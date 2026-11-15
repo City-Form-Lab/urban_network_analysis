@@ -124,6 +124,18 @@ appear in every accessibility metric equally. Observer points are
 See :doc:`observers_obstacles` for the full obstacle model.
 
 
+Known origin-destination ids
+----------------------------
+
+:py:data:`settings_reference:origin_destination_id_column` and
+:py:data:`settings_reference:destination_id_column` do not filter an
+accessibility run. If both are set, ``RunAccessibility()`` logs a
+warning and still scores every origin against every destination.
+Those columns are honored by ``RunFlow()`` (either flow engine),
+including when a batch pairing file sets them on a flow row.
+``destination_id_column`` by itself is only a label and does not warn.
+
+
 What gets exported
 ------------------
 

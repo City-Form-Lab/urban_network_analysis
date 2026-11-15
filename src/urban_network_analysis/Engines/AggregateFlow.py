@@ -438,10 +438,29 @@ class AggregateFlow(Base):
         """Resolve Settings into a flat runtime-params dict.
 
         Only the fields this engine actually reads are returned — it
-        does not enumerate k alternatives, support assigned routing, or
-        emit per-route/debug-print records, so those Settings fields
-        (and their cross-checks) are Flow's concern, not this engine's.
+        does not enumerate k alternatives or emit per-route records.
+        Assigned routing uses the same origin/destination id index as
+        the k-alternatives engine.
         """
+        ord_col = (s.origin_destination_id_column or "").strip()
+        dst_col = (s.destination_id_column or "").strip()
+        assigned_routing = bool(ord_col and dst_col)
+        if assigned_routing:
+            if getattr(self.topology.origins, "assigned_dest_id", None) is None:
+                raise RuntimeError(
+                    "origin_destination_id_column is set but the topology "
+                    "was built without it.  Rebuild the topology after "
+                    "setting origin_destination_id_column (or delete the "
+                    "topology cache)."
+                )
+            if getattr(self.topology.destinations, "id_to_dest_indices", None) is None:
+                raise RuntimeError(
+                    "destination_id_column is set but the topology was "
+                    "built without it.  Rebuild the topology after "
+                    "setting destination_id_column (or delete the "
+                    "topology cache)."
+                )
+
         ratio        = float(s.flow_detour_ratio)
         buffer       = float(s.flow_detour_buffer)
         mode         = str(s.flow_detour_mode).strip().lower()
@@ -536,6 +555,7 @@ class AggregateFlow(Base):
             elevation         = bool(s.elevation),
             elevation_penalty = float(s.elevation_penalty),
             compute_node_flow = bool(s.flow_compute_node_flow),
+            assigned_routing  = assigned_routing,
         )
 
     # ──────────────────────────────────────────────────────────────────
@@ -715,7 +735,8 @@ class AggregateFlow(Base):
             + (f" (method={ns['decay_method']}, curve={ns['decay_curve']})"
                if ns['decay'] else "")
             + f", path_penalty={ns['path_penalty']}, "
-            f"turns={ns['use_turns']}",
+            f"turns={ns['use_turns']}"
+            + (", assigned_routing=ON" if ns["assigned_routing"] else ""),
             v=1,
         )
 
@@ -840,6 +861,7 @@ class AggregateFlow(Base):
             f"nonzero={int(np.count_nonzero(self.edge_flow))}",
             v=1,
         )
+        self._log_assigned_routing_summary(ns)
 
     def _accumulate_observer_flows(self, bw_AB, bw_BA) -> None:
         """Observer point flow accumulation.
@@ -905,6 +927,82 @@ class AggregateFlow(Base):
     def _gradient_limit(self, ns) -> float:
         return self._gradient_limit_for(ns)
 
+    def _assigned_match(self, o_pos: int) -> np.ndarray:
+        """Destination positions whose id matches this origin.
+
+        Call only when assigned routing is on. An empty array means the
+        origin's id names no destination.
+        """
+        key = self.topology.origins.assigned_dest_id[o_pos]
+        if key is None:
+            return np.zeros(0, dtype=np.int32)
+        allowed = self.topology.destinations.id_to_dest_indices.get(key)
+        if allowed is None or len(allowed) == 0:
+            return np.zeros(0, dtype=np.int32)
+        return allowed
+
+    def _note_assigned(self, kind: str) -> None:
+        with self._assigned_stats_lock:
+            self._assigned_stats[kind] += 1
+
+    def _log_assigned_routing_summary(self, ns) -> None:
+        if not ns.get("assigned_routing"):
+            return
+        n_origins = len(self.topology.origins.node_weight)
+        no_match = self._assigned_stats["no_match"]
+        unreach = self._assigned_stats["unreachable"]
+        served = n_origins - no_match - unreach
+        self.logger.log(
+            "AggregateFlow",
+            f"Assigned-routing summary: "
+            f"{served}/{n_origins} origins served; "
+            f"{no_match} skipped (assigned ID matched no destination); "
+            f"{unreach} skipped (assigned destinations not reachable "
+            f"within {ns['search_radius']:.0f}m). "
+            "Check the join column / search_radius if these counts "
+            "are unexpectedly high.",
+            v=1,
+        )
+
+    def _gradients_for_active(self, rev_csr, source_ids, limit, active):
+        """Backward Dijkstra for destinations some origin actually names.
+
+        Inactive destinations keep an empty slice so destination indexing
+        in the origin loop does not change. Parts are appended in
+        ascending destination order, matching the cumsum indptr.
+        """
+        n_src = int(source_ids.shape[0])
+        n_total = int(rev_csr.shape[0])
+        counts = np.zeros(n_src, dtype=np.int64)
+        idx_parts, dist_parts, pred_parts = [], [], []
+        active_idx = np.flatnonzero(np.asarray(active, dtype=bool))
+        if active_idx.size:
+            chunk = max(1, int(1e8 // max(n_total, 1)))
+            for s in range(0, int(active_idx.size), chunk):
+                batch = active_idx[s:s + chunk]
+                dist, preds = _scipy_dijkstra(
+                    rev_csr, directed=True,
+                    indices=source_ids[batch],
+                    limit=limit,
+                    return_predecessors=True,
+                )
+                if dist.ndim == 1:
+                    dist = dist[None, :]
+                    preds = preds[None, :]
+                finite = np.isfinite(dist)
+                for k in range(batch.shape[0]):
+                    cols = np.flatnonzero(finite[k])
+                    counts[int(batch[k])] = cols.shape[0]
+                    idx_parts.append(cols.astype(np.int64))
+                    dist_parts.append(dist[k, cols].astype(np.float64))
+                    pred_parts.append(preds[k, cols].astype(np.int32))
+        indptr = np.zeros(n_src + 1, dtype=np.int64)
+        np.cumsum(counts, out=indptr[1:])
+        nodes = np.concatenate(idx_parts) if idx_parts else np.zeros(0, np.int64)
+        dist_out = np.concatenate(dist_parts) if dist_parts else np.zeros(0, np.float64)
+        pred_out = np.concatenate(pred_parts) if pred_parts else np.zeros(0, np.int32)
+        return indptr, nodes, dist_out, pred_out
+
     def _precompute_dest_gradients(self, ns):
         """Bounded backward Dijkstra from every destination virtual node.
 
@@ -923,6 +1021,22 @@ class AggregateFlow(Base):
         n_total  = self._csr_indptr.shape[0] - 1
         limit    = self._gradient_limit(ns)
         dest_nodes = np.arange(n_net, n_net + n_dest, dtype=np.int64)
+
+        # Assigned routing: search only destinations some origin names.
+        # The all-pairs loop below is unchanged when the mask is absent.
+        active = getattr(self.topology.destinations, "paired_anywhere", None)
+        if active is not None:
+            indptr, nodes, dist, pred = self._gradients_for_active(
+                self._csr_rev, dest_nodes, limit, active,
+            )
+            self.logger.log(
+                "AggregateFlow",
+                f"Gradient storage (assigned routing): {nodes.shape[0]:,} "
+                f"finite entries for {int(np.count_nonzero(active))} of "
+                f"{n_dest} destinations.",
+                v=2,
+            )
+            return indptr, nodes, dist, pred
 
         # Chunked scipy calls bound the dense intermediate to ~0.8 GB.
         chunk = max(1, int(1e8 // max(n_total, 1)))
@@ -1051,72 +1165,98 @@ class AggregateFlow(Base):
                     if not use_o_weights:
                         o_weight = 1.0
 
-                    # Origin virtual node index (added to CSR by
-                    # _build_digraph) and the origin snap edge id.
-                    origin_virtual = self._first_origin_node + o_pos
-                    o_edge_id      = int(origins.nearest_edge_id[o_pos])
+                    # Unmatched assigned origins generate no trips, so
+                    # skip the forward search entirely.
+                    allowed = None
+                    if ns["assigned_routing"]:
+                        allowed = self._assigned_match(o_pos)
+                        if allowed.size == 0:
+                            self._note_assigned("no_match")
+                            allowed = None
 
-                    # Forward Dijkstra from the origin virtual node
-                    # (single source, bounded by the gradient limit)
-                    # with predecessors.  scipy_dijkstra releases the
-                    # GIL for its native inner loop, so threading here
-                    # scales across cores.
-                    d_o, pred_o = _scipy_dijkstra(
-                        self._csr_fwd, directed=True,
-                        indices=origin_virtual, limit=grad_limit,
-                        return_predecessors=True,
-                    )
+                    if allowed is not None or not ns["assigned_routing"]:
+                        # Origin virtual node index (added to CSR by
+                        # _build_digraph) and the origin snap edge id.
+                        origin_virtual = self._first_origin_node + o_pos
+                        o_edge_id      = int(origins.nearest_edge_id[o_pos])
 
-                    d_shortest_arr = d_o[dest_node_ids]
-
-                    trip_vols = _compute_trip_volumes(
-                        o_weight, dest_weights, d_shortest_arr,
-                        radius, gravity_beta, decay_on, decay_curve_dcy,
-                        use_nearest, use_d_weights,
-                        ns["decay_method"], float(ns["gravity_cap"]),
-                    )
-
-                    for d_idx in range(n_dest):
-                        d_shortest = float(d_shortest_arr[d_idx])
-                        trip_vol   = float(trip_vols[d_idx])
-                        if trip_vol <= 0.0 or not np.isfinite(d_shortest):
-                            continue
-                        if d_shortest > radius:
-                            continue
-
-                        budget = float(_cutoff_for_shortest(
-                            d_shortest, mode, ratio, buffer,
-                        ))
-
-                        # Scatter this destination's sparse gradient into
-                        # the reusable dense buffers for the kernel.
-                        s0, s1 = g_indptr[d_idx], g_indptr[d_idx + 1]
-                        cols = g_nodes[s0:s1]
-                        dd_buf[cols] = g_dist[s0:s1]
-                        pd_buf[cols] = g_pred[s0:s1]
-
-                        delivered = _accumulate_od_flow(
-                            self._csr_indptr, self._csr_indices, self._csr_weights,
-                            self._csr_edge_id, self._csr_direction,
-                            d_o, dd_buf, pred_o, pd_buf,
-                            origin_virtual, int(dest_node_ids[d_idx]),
-                            o_edge_id, int(dest_edge_ids[d_idx]),
-                            d_shortest, budget,
-                            decay_curve_id, decay_beta, decay_midpoint,
-                            trip_vol,
-                            n_net,
-                            buf_AB, buf_BA, buf_node,
+                        # Forward Dijkstra from the origin virtual node
+                        # (single source, bounded by the gradient limit)
+                        # with predecessors.  scipy_dijkstra releases the
+                        # GIL for its native inner loop, so threading here
+                        # scales across cores.
+                        d_o, pred_o = _scipy_dijkstra(
+                            self._csr_fwd, directed=True,
+                            indices=origin_virtual, limit=grad_limit,
+                            return_predecessors=True,
                         )
 
-                        # Reset only the touched entries.
-                        dd_buf[cols] = np.inf
-                        pd_buf[cols] = -9999
+                        d_shortest_arr = d_o[dest_node_ids]
+                        d_iter = range(n_dest)
+                        run_pairs = True
+                        if ns["assigned_routing"]:
+                            # Copy before writing: this is a view into d_o,
+                            # which the via-arc kernel still reads.
+                            d_shortest_arr = np.array(d_shortest_arr, dtype=np.float64, copy=True)
+                            blocked = np.ones(n_dest, dtype=bool)
+                            blocked[allowed] = False
+                            d_shortest_arr[blocked] = np.inf
+                            reachable = np.isfinite(d_shortest_arr) & (d_shortest_arr <= radius)
+                            if not bool(reachable.any()):
+                                self._note_assigned("unreachable")
+                                run_pairs = False
+                            else:
+                                d_iter = allowed
 
-                        gap = abs(delivered - trip_vol)
-                        if gap > 1e-6 * max(1.0, trip_vol):
-                            local_n_gap[slot] += 1
-                            if gap > local_worst[slot]:
-                                local_worst[slot] = gap
+                        if run_pairs:
+                            trip_vols = _compute_trip_volumes(
+                                o_weight, dest_weights, d_shortest_arr,
+                                radius, gravity_beta, decay_on, decay_curve_dcy,
+                                use_nearest, use_d_weights,
+                                ns["decay_method"], float(ns["gravity_cap"]),
+                            )
+
+                            for d_idx in d_iter:
+                                d_shortest = float(d_shortest_arr[d_idx])
+                                trip_vol   = float(trip_vols[d_idx])
+                                if trip_vol <= 0.0 or not np.isfinite(d_shortest):
+                                    continue
+                                if d_shortest > radius:
+                                    continue
+
+                                budget = float(_cutoff_for_shortest(
+                                    d_shortest, mode, ratio, buffer,
+                                ))
+
+                                # Scatter this destination's sparse gradient into
+                                # the reusable dense buffers for the kernel.
+                                s0, s1 = g_indptr[d_idx], g_indptr[d_idx + 1]
+                                cols = g_nodes[s0:s1]
+                                dd_buf[cols] = g_dist[s0:s1]
+                                pd_buf[cols] = g_pred[s0:s1]
+
+                                delivered = _accumulate_od_flow(
+                                    self._csr_indptr, self._csr_indices, self._csr_weights,
+                                    self._csr_edge_id, self._csr_direction,
+                                    d_o, dd_buf, pred_o, pd_buf,
+                                    origin_virtual, int(dest_node_ids[d_idx]),
+                                    o_edge_id, int(dest_edge_ids[d_idx]),
+                                    d_shortest, budget,
+                                    decay_curve_id, decay_beta, decay_midpoint,
+                                    trip_vol,
+                                    n_net,
+                                    buf_AB, buf_BA, buf_node,
+                                )
+
+                                # Reset only the touched entries.
+                                dd_buf[cols] = np.inf
+                                pd_buf[cols] = -9999
+
+                                gap = abs(delivered - trip_vol)
+                                if gap > 1e-6 * max(1.0, trip_vol):
+                                    local_n_gap[slot] += 1
+                                    if gap > local_worst[slot]:
+                                        local_worst[slot] = gap
 
                 # Progress update — cheap counter increment under lock,
                 # periodic log line with rate + ETA.
@@ -1240,6 +1380,20 @@ class AggregateFlow(Base):
         limit    = self._gradient_limit(ns)
         d_states = self._lg_d_states
 
+        active = getattr(self.topology.destinations, "paired_anywhere", None)
+        if active is not None:
+            indptr, nodes, dist, pred = self._gradients_for_active(
+                self._lg_rev, d_states, limit, active,
+            )
+            self.logger.log(
+                "AggregateFlow",
+                f"Gradient storage (turn-aware, assigned routing): "
+                f"{nodes.shape[0]:,} finite entries for "
+                f"{int(np.count_nonzero(active))} of {n_dest} destinations.",
+                v=2,
+            )
+            return indptr, nodes, dist, pred
+
         chunk = max(1, int(1e8 // max(n_states, 1)))
         idx_parts, dist_parts, pred_parts = [], [], []
         counts = np.zeros(n_dest, dtype=np.int64)
@@ -1349,62 +1503,84 @@ class AggregateFlow(Base):
                     if not use_o_weights:
                         o_weight = 1.0
 
-                    o_state   = int(self._lg_o_states[o_pos])
-                    o_edge_id = int(origins.nearest_edge_id[o_pos])
+                    allowed = None
+                    if ns["assigned_routing"]:
+                        allowed = self._assigned_match(o_pos)
+                        if allowed.size == 0:
+                            self._note_assigned("no_match")
+                            allowed = None
 
-                    d_o, pred_o = _scipy_dijkstra(
-                        self._lg_fwd, directed=True,
-                        indices=o_state, limit=grad_limit,
-                        return_predecessors=True,
-                    )
+                    if allowed is not None or not ns["assigned_routing"]:
+                        o_state   = int(self._lg_o_states[o_pos])
+                        o_edge_id = int(origins.nearest_edge_id[o_pos])
 
-                    d_shortest_arr = d_o[d_states]
-
-                    trip_vols = _compute_trip_volumes(
-                        o_weight, dest_weights, d_shortest_arr,
-                        radius, gravity_beta, decay_on, decay_curve_dcy,
-                        use_nearest, use_d_weights,
-                        ns["decay_method"], float(ns["gravity_cap"]),
-                    )
-
-                    for d_idx in range(n_dest):
-                        d_shortest = float(d_shortest_arr[d_idx])
-                        trip_vol   = float(trip_vols[d_idx])
-                        if trip_vol <= 0.0 or not np.isfinite(d_shortest):
-                            continue
-                        if d_shortest > radius:
-                            continue
-
-                        budget = float(_cutoff_for_shortest(
-                            d_shortest, mode, ratio, buffer,
-                        ))
-
-                        s0, s1 = g_indptr[d_idx], g_indptr[d_idx + 1]
-                        cols = g_nodes[s0:s1]
-                        dd_buf[cols] = g_dist[s0:s1]
-                        pd_buf[cols] = g_pred[s0:s1]
-
-                        delivered = _accumulate_od_flow_turns(
-                            st_eid, st_dir, st_head, st_is_net, st_src,
-                            d_o, dd_buf, pred_o, pd_buf,
-                            o_state, int(d_states[d_idx]),
-                            n_net + d_idx,
-                            o_edge_id, int(dest_edge_ids[d_idx]),
-                            d_shortest, budget,
-                            decay_curve_id, decay_beta, decay_midpoint,
-                            trip_vol,
-                            n_net,
-                            buf_AB, buf_BA, buf_node,
+                        d_o, pred_o = _scipy_dijkstra(
+                            self._lg_fwd, directed=True,
+                            indices=o_state, limit=grad_limit,
+                            return_predecessors=True,
                         )
 
-                        dd_buf[cols] = np.inf
-                        pd_buf[cols] = -9999
+                        d_shortest_arr = d_o[d_states]
+                        d_iter = range(n_dest)
+                        run_pairs = True
+                        if ns["assigned_routing"]:
+                            d_shortest_arr = np.array(d_shortest_arr, dtype=np.float64, copy=True)
+                            blocked = np.ones(n_dest, dtype=bool)
+                            blocked[allowed] = False
+                            d_shortest_arr[blocked] = np.inf
+                            reachable = np.isfinite(d_shortest_arr) & (d_shortest_arr <= radius)
+                            if not bool(reachable.any()):
+                                self._note_assigned("unreachable")
+                                run_pairs = False
+                            else:
+                                d_iter = allowed
 
-                        gap = abs(delivered - trip_vol)
-                        if gap > 1e-6 * max(1.0, trip_vol):
-                            local_n_gap[slot] += 1
-                            if gap > local_worst[slot]:
-                                local_worst[slot] = gap
+                        if run_pairs:
+                            trip_vols = _compute_trip_volumes(
+                                o_weight, dest_weights, d_shortest_arr,
+                                radius, gravity_beta, decay_on, decay_curve_dcy,
+                                use_nearest, use_d_weights,
+                                ns["decay_method"], float(ns["gravity_cap"]),
+                            )
+
+                            for d_idx in d_iter:
+                                d_shortest = float(d_shortest_arr[d_idx])
+                                trip_vol   = float(trip_vols[d_idx])
+                                if trip_vol <= 0.0 or not np.isfinite(d_shortest):
+                                    continue
+                                if d_shortest > radius:
+                                    continue
+
+                                budget = float(_cutoff_for_shortest(
+                                    d_shortest, mode, ratio, buffer,
+                                ))
+
+                                s0, s1 = g_indptr[d_idx], g_indptr[d_idx + 1]
+                                cols = g_nodes[s0:s1]
+                                dd_buf[cols] = g_dist[s0:s1]
+                                pd_buf[cols] = g_pred[s0:s1]
+
+                                delivered = _accumulate_od_flow_turns(
+                                    st_eid, st_dir, st_head, st_is_net, st_src,
+                                    d_o, dd_buf, pred_o, pd_buf,
+                                    o_state, int(d_states[d_idx]),
+                                    n_net + d_idx,
+                                    o_edge_id, int(dest_edge_ids[d_idx]),
+                                    d_shortest, budget,
+                                    decay_curve_id, decay_beta, decay_midpoint,
+                                    trip_vol,
+                                    n_net,
+                                    buf_AB, buf_BA, buf_node,
+                                )
+
+                                dd_buf[cols] = np.inf
+                                pd_buf[cols] = -9999
+
+                                gap = abs(delivered - trip_vol)
+                                if gap > 1e-6 * max(1.0, trip_vol):
+                                    local_n_gap[slot] += 1
+                                    if gap > local_worst[slot]:
+                                        local_worst[slot] = gap
 
                 with progress_lock:
                     n_done[0] += 1

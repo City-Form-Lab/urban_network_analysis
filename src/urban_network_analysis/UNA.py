@@ -217,6 +217,11 @@ class UNA:
 
         has_model = False
 
+        # Accessibility engines still score every origin against every
+        # destination. Warn here, not inside the engines, so RunFlow's
+        # gravity-cap pass (which constructs the same engines) stays quiet.
+        self._warn_if_accessibility_ignores_assigned_pairs("UNA Accessibility")
+
         if self.settings.turns:
             if not self.settings.elevation:
                 self.topology.logger.log(
@@ -271,6 +276,26 @@ class UNA:
             self.accessibility.ExportAccessibilityResults(self.settings, folder_prefix="accessibility_", file_name=self.settings.output_file_name)
 
         # should i clean up the topology and accessibility results from memory after export? maybe not, as user might want to run flow after centrality and it would be good to have the topology already built. I can always add a function to clear results from memory if needed.
+
+    def _warn_if_accessibility_ignores_assigned_pairs(self, event: str) -> None:
+        """Log when a shared origin-destination id will not filter this run.
+
+        Both id columns together mean the user asked for assigned pairs.
+        Accessibility and the OD matrix still use every origin and every
+        destination. ``destination_id_column`` alone is only a label.
+        """
+        ord_col = (self.settings.origin_destination_id_column or "").strip()
+        dst_col = (self.settings.destination_id_column or "").strip()
+        if not (ord_col and dst_col):
+            return
+        self.topology.logger.log(
+            event,
+            "WARNING: origin_destination_id_column and destination_id_column "
+            "are set, but this analysis does not filter origin-destination "
+            "pairs. The ids are ignored and every origin is scored against "
+            "every destination. Assigned pairs are honored by RunFlow().",
+            v=1,
+        )
 
     def _ResolveGravityCap(self) -> None:
         """Resolve a percentile-string flow_gravity_cap ("p95", "max")
@@ -428,6 +453,8 @@ class UNA:
 
         # OD_Matrix() needs graph_engine on the main instance — force single-threaded
         self.settings.cluster_parallel = False
+
+        self._warn_if_accessibility_ignores_assigned_pairs("RunODM")
 
         if self.settings.turns:
             self.topology.logger.log("RunODM", f"Using AccessibilityWTurns (turn threshold={self.settings.turn_threshold}, penalty={self.settings.turn_penalty})", v=1)

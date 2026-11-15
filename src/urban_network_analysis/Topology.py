@@ -2,6 +2,7 @@
 from __future__ import annotations
 from cProfile import label
 import os
+import re
 os.environ['USE_PYGEOS'] = '0'
 import math
 
@@ -39,6 +40,70 @@ from .Logger import Logger
 
 ## GLOBAL CONSTANTS ##
 ACCEPTIBLE_GEOMETRY_SOURCES = str|Path|gpd.GeoDataFrame
+
+def _pair_key(value):
+    """Canonical key for assigned origin-destination routing.
+
+    ``3``, ``3.0``, and ``"3"`` match. Blank and null values match nothing.
+    """
+    if value is None or value is pd.NA:
+        return None
+    if isinstance(value, (str, bytes)):
+        text = str(value).strip()
+        if not text or text.lower() in {"nan", "none", "<na>", "nat"}:
+            return None
+        return _pair_key_from_text(text)
+    if isinstance(value, (bool, np.bool_)):
+        return "True" if bool(value) else "False"
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        if not np.isfinite(value):
+            return None
+        if float(value).is_integer():
+            return str(int(value))
+        return str(float(value))
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "<na>", "nat"}:
+        return None
+    return _pair_key_from_text(text)
+
+
+def _pair_key_from_text(text: str):
+    if re.fullmatch(r"[+-]?\d+", text):
+        return str(int(text))
+    if re.fullmatch(r"[+-]?\d+\.0+", text):
+        return str(int(text.split(".", 1)[0]))
+    try:
+        number = float(text)
+    except ValueError:
+        return text
+    if not np.isfinite(number):
+        return None
+    if number.is_integer():
+        return str(int(number))
+    return str(number)
+
+
+def _index_dest_ids(uid_values) -> dict:
+    """Map a canonical destination id to the positions that carry it."""
+    if hasattr(uid_values, "to_numpy"):
+        values = uid_values.to_numpy()
+    else:
+        values = uid_values
+    buckets: dict = {}
+    for i, value in enumerate(values):
+        key = _pair_key(value)
+        if key is None:
+            continue
+        buckets.setdefault(key, []).append(i)
+    return {key: np.asarray(idxs, dtype=np.int32) for key, idxs in buckets.items()}
+
 
 class Topology:
 
@@ -199,18 +264,23 @@ class Topology:
         cost_attribute = settings.origin_weight_column if hasattr(settings, 'origin_weight_column') else "Count"
         default_cost = settings.default_cost if hasattr(settings, 'default_cost') else 1
         uid_attribute = settings.origin_uid_column if hasattr(settings, 'origin_uid_column') else None
+        group_id_attribute = (getattr(settings, "origin_destination_id_column", None) or "").strip() or None
 
         # self.logger.log('Add origins', f"Adding origins from source {source_file} with cost attribute '{cost_attribute}' and default cost {default_cost}.", v=2)
 
         if not os.path.isfile(source_file):
             raise FileNotFoundError(f"Origins file not found: {source_file}")
-        self.origins = self.BuildAccessPoints(source_file, cost_attribute, default_cost, uid_attribute, label="Origins")
+        self.origins = self.BuildAccessPoints(
+            source_file, cost_attribute, default_cost, uid_attribute,
+            label="Origins", group_id_attribute=group_id_attribute,
+        )
         # Cluster assignments are derived from the loaded layers — a fresh
         # origins object has no clasters_byId, so any previously built
         # clusters are invalid. Reset the flag so engines rebuild them
         # (RunBatch reloads layers per row; without this, row 2+ of a
         # clustered batch crashes with KeyError on clasters_byId).
         self.has_clusters = False
+        self._build_assigned_routing(settings)
         self.logger.log("Origins added", f"Origins added from source {source_file}, with {len(self.origins.geometry)} points.", v=1)
 
     def AddDestinations(self, settings: Settings):
@@ -226,7 +296,73 @@ class Topology:
         # Fresh destinations invalidate previously built clusters (see
         # AddOrigins) — force a rebuild on the next clustered run.
         self.has_clusters = False
+        self._build_assigned_routing(settings)
         self.logger.log("Destinations added", f"Destinations added from source {source_file}, with {len(self.destinations.geometry)} points.", v=1)
+
+    def _build_assigned_routing(self, settings: Settings) -> None:
+        """Index origins to the destinations that share their group id.
+
+        No-op unless both ``origin_destination_id_column`` and
+        ``destination_id_column`` are set and both layers are loaded.
+        Stores the attributes the flow engines already read:
+        ``origins.assigned_dest_id`` and ``destinations.id_to_dest_indices``.
+        ``destinations.paired_anywhere`` marks destinations named by at
+        least one origin, so backward searches can skip the rest.
+        """
+        if self.origins is None or self.destinations is None:
+            return
+
+        ord_col = (getattr(settings, "origin_destination_id_column", None) or "").strip()
+        dst_col = (getattr(settings, "destination_id_column", None) or "").strip()
+        if not (ord_col and dst_col):
+            self.destinations.id_to_dest_indices = None
+            self.destinations.paired_anywhere = None
+            return
+
+        raw = getattr(self.origins, "assigned_dest_id", None)
+        if raw is None:
+            raise ValueError(
+                "origin_destination_id_column is set but origins were loaded "
+                f"without column {ord_col!r}. Reload origins after setting it."
+            )
+
+        raw_values = np.asarray(raw, dtype=object).reshape(-1)
+        keys = np.empty(raw_values.shape[0], dtype=object)
+        for i, value in enumerate(raw_values):
+            keys[i] = _pair_key(value)
+        self.origins.assigned_dest_id = keys
+
+        if getattr(self.destinations, "uid", None) is None:
+            raise ValueError(
+                "destination_id_column is set but destinations have no ids. "
+                f"Reload destinations after setting column {dst_col!r}."
+            )
+        index = _index_dest_ids(self.destinations.uid)
+        self.destinations.id_to_dest_indices = index
+
+        n_dest = int(len(self.destinations.node_weight))
+        referenced = np.zeros(n_dest, dtype=bool)
+        n_pairs = 0
+        n_unmatched = 0
+        for key in keys:
+            if key is None:
+                n_unmatched += 1
+                continue
+            matched = index.get(key)
+            if matched is None or len(matched) == 0:
+                n_unmatched += 1
+                continue
+            referenced[matched] = True
+            n_pairs += int(len(matched))
+        self.destinations.paired_anywhere = referenced
+        self.logger.log(
+            "Assigned routing",
+            f"{n_pairs} origin-destination links from '{ord_col}' "
+            f"to '{dst_col}'; {n_unmatched} origins match no destination; "
+            f"{int(referenced.sum())} of {n_dest} destinations are named "
+            f"by at least one origin.",
+            v=1,
+        )
 
     # ──────────────────────────────────────────────────────────────────
     # v2.4.4 — Observer points (passive flow counters, flow only)
@@ -626,7 +762,7 @@ class Topology:
             store_zero_penalties=store_zero_penalties,
         )
 
-    def BuildAccessPoints(self, source_file : str, cost_attribute: str = "Count", default_cost: float = 1, uid_attribute: str = None, label: str = "Access points") -> AccessPoints:
+    def BuildAccessPoints(self, source_file : str, cost_attribute: str = "Count", default_cost: float = 1, uid_attribute: str = None, label: str = "Access points", group_id_attribute: str = None) -> AccessPoints:
 
 
         """
@@ -716,7 +852,26 @@ class Topology:
                 v=1,
             )
             weights = np.ones(len(gdf), dtype=np.float64)
-        uid        = np.arange(len(gdf)) if not uid_attribute else gdf[uid_attribute]
+        if uid_attribute:
+            if uid_attribute not in gdf.columns:
+                raise ValueError(
+                    f"{label} file has no column {uid_attribute!r}. "
+                    f"Available columns: {list(gdf.columns)}."
+                )
+            uid = gdf[uid_attribute]
+        else:
+            uid = np.arange(len(gdf))
+
+        if group_id_attribute:
+            if group_id_attribute not in gdf.columns:
+                raise ValueError(
+                    f"{label} file has no column {group_id_attribute!r} "
+                    f"(origin_destination_id_column). "
+                    f"Available columns: {list(gdf.columns)}."
+                )
+            group_ids = gdf[group_id_attribute].to_numpy()
+        else:
+            group_ids = None
 
         raw        = gdf
 
@@ -725,6 +880,7 @@ class Topology:
         pt.geometry = pts
         pt.node_weight = weights
         pt.uid = uid
+        pt.assigned_dest_id = group_ids
 
 
         max_workers = min(self.num_threads, len(weights))
@@ -2095,6 +2251,13 @@ class AccessPoints:
         self.weight_to_end: np.ndarray = None
 
         self.clasters_byId = {}
+
+        # Assigned origin-destination routing. Origins store one group id
+        # per point; destinations store id -> positions and a mask of
+        # positions some origin actually names. None means all-pairs.
+        self.assigned_dest_id = None
+        self.id_to_dest_indices = None
+        self.paired_anywhere = None
 
     @property
     def xy(self) -> np.ndarray:
