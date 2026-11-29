@@ -88,7 +88,7 @@ except Exception:
 
 
 _VALID_METHODS = ("none", "exponential", "logistic")
-_VALID_MODES   = ("ratio", "buffer", "min")
+_VALID_MODES   = ("ratio", "buffer", "min", "power")
 
 
 def _normalize_method(name) -> str:
@@ -125,13 +125,18 @@ def _turn_cost_geometric(node_xy, n_net, prev_node, curr_node, next_node,
     return turn_penalty_amt if deviation > turn_threshold_deg else 0.0
 
 
-def _cutoff_for_shortest(shortest_d: float, mode: str, ratio: float, buffer: float) -> float:
+def _cutoff_for_shortest(shortest_d: float, mode: str, ratio: float, buffer: float,
+                         gamma: float = 0.0, alpha: float = 0.0) -> float:
     if mode == "ratio":
         return shortest_d * ratio
     if mode == "buffer":
         return shortest_d + buffer
     if mode == "min":
         return min(shortest_d * ratio, shortest_d + buffer)
+    if mode == "power":
+        # Sub-linear excess: allowed detour = gamma * d^alpha (relative
+        # tolerance declines with trip length; alpha=1 ~ ratio, 0 ~ buffer).
+        return shortest_d + gamma * (shortest_d ** alpha if shortest_d > 0.0 else 0.0)
     raise ValueError(f"Unknown detour_mode {mode!r}, expected one of {_VALID_MODES}.")
 
 
@@ -975,7 +980,23 @@ class Flow(Base):
 
         gravity_midpoint = float(s.gravity_logistic_midpoint)
         route_beta       = float(s.flow_route_enumeration_beta)
-        route_midpoint   = float(s.flow_route_enumeration_logistic_midpoint)
+
+        # Midpoint: a number (global, legacy) or "auto" (per-OD:
+        # midpoint_od = kappa * that pair's allowed excess budget).
+        _mp_raw = s.flow_route_enumeration_logistic_midpoint
+        midpoint_auto = isinstance(_mp_raw, str) and _mp_raw.strip().lower() == "auto"
+        route_midpoint = 0.0 if midpoint_auto else float(_mp_raw)
+        kappa = float(s.flow_route_penalty_midpoint_fraction)
+
+        power_gamma = float(s.flow_detour_power_gamma)
+        power_alpha = float(s.flow_detour_power_alpha)
+
+        if midpoint_auto and path_penalty == "logistic":
+            self.logger.log(
+                "Flow",
+                f"Logistic path penalty midpoint='auto': per-OD midpoint = "
+                f"{kappa:g} x (detour budget - shortest cost).", v=1,
+            )
 
         if path_penalty == "exponential" and route_beta <= 0.0:
             self.logger.log(
@@ -985,7 +1006,8 @@ class Flow(Base):
                 "bundle will share equal weight (decay degenerates to flat).  "
                 "Set flow_route_enumeration_beta > 0.", v=1,
             )
-        if path_penalty == "logistic" and route_midpoint <= 0.0 and route_beta <= 0.0:
+        if (path_penalty == "logistic" and not midpoint_auto
+                and route_midpoint <= 0.0 and route_beta <= 0.0):
             self.logger.log(
                 "Flow",
                 "WARNING: flow_path_detour_penalty='logistic' but "
@@ -1069,6 +1091,10 @@ class Flow(Base):
             path_penalty               = path_penalty,
             route_beta                 = route_beta_effective,
             route_midpoint             = route_midpoint,
+            midpoint_auto              = midpoint_auto,
+            kappa                      = kappa,
+            power_gamma                = power_gamma,
+            power_alpha                = power_alpha,
             use_o_weights              = bool(s.flow_origin_weights),
             use_d_weights              = bool(s.flow_destination_weights),
             use_turns                  = bool(s.turns),
@@ -1447,6 +1473,10 @@ class Flow(Base):
             d_cutoffs = d_shortest_arr * ns["ratio"]
         elif ns["mode"] == "buffer":
             d_cutoffs = d_shortest_arr + ns["buffer"]
+        elif ns["mode"] == "power":
+            d_cutoffs = d_shortest_arr + ns["power_gamma"] * np.power(
+                np.maximum(d_shortest_arr, 0.0), ns["power_alpha"],
+            )
         else:
             d_cutoffs = np.minimum(
                 d_shortest_arr * ns["ratio"], d_shortest_arr + ns["buffer"],
@@ -1618,9 +1648,21 @@ class Flow(Base):
         if ns["path_penalty"] == "exponential":
             penalties = np.exp(-ns["route_beta"] * _path_excess)
         elif ns["path_penalty"] == "logistic":
-            penalties = 1.0 / (1.0 + np.exp(
-                ns["route_beta"] * (_path_excess - ns["route_midpoint"])
-            ))
+            if ns["midpoint_auto"]:
+                # Per-OD midpoint: kappa x this pair's allowed excess
+                # (budget - shortest), so the weight profile is
+                # scale-free across trip lengths.
+                _mid = np.maximum(
+                    ns["kappa"] * (d_cutoffs[out_path_dest_idx[:n_paths]]
+                                   - _path_shortest),
+                    1e-9,
+                )
+                _k = np.log(99.0) / _mid
+                penalties = 1.0 / (1.0 + np.exp(_k * (_path_excess - _mid)))
+            else:
+                penalties = 1.0 / (1.0 + np.exp(
+                    ns["route_beta"] * (_path_excess - ns["route_midpoint"])
+                ))
         else:
             penalties = np.ones(n_paths, dtype=np.float64)
 
@@ -1924,7 +1966,11 @@ class Flow(Base):
             f"Centrality run (k_alternatives, K={ns['n_alternatives']}, "
             f"penalty={ns['alternative_penalty_factor']}): "
             f"search_radius={ns['search_radius']}, "
-            f"detour_mode={ns['mode']}, ratio={ns['ratio']}, buffer={ns['buffer']}, "
+            f"detour_mode={ns['mode']}, "
+            + (f"gamma={ns['power_gamma']}, alpha={ns['power_alpha']}, "
+               if ns['mode'] == "power"
+               else f"ratio={ns['ratio']}, buffer={ns['buffer']}, ")
+            + 
             f"decay={ns['decay']}"
             + (
                 f" (method={ns['decay_method']}, curve={ns['decay_curve']}"

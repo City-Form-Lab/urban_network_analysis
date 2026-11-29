@@ -3,6 +3,33 @@ Changelog
 
 This page will track changes in future UNA releases.
 
+.. rubric:: Unreleased (feature branch: power-detour-mode)
+
+- **Power-law detour envelopes.** New ``flow_detour_mode = "power"``
+  sets each OD pair's allowed detour *excess* to
+  ``gamma * d^alpha`` of its shortest cost ``d``
+  (``flow_detour_power_gamma``, ``flow_detour_power_alpha``), so the
+  relative detour tolerance declines with trip length as observed in
+  GPS route-choice data. Opt-in; ``"ratio"`` remains the default.
+- **Per-OD logistic path-penalty midpoint.**
+  ``flow_route_enumeration_logistic_midpoint`` now also accepts
+  ``"auto"``: the midpoint becomes
+  ``flow_route_penalty_midpoint_fraction`` × each pair's allowed
+  excess, giving the same relative weight profile at every trip
+  length (with fraction 0.5, split weight reaches 0.01 exactly at
+  the detour-budget edge). Opt-in; the numeric global midpoint
+  remains the default.
+- **aggregate_flow logistic parity fix.** The aggregate engine's
+  logistic path penalty was missing the midpoint shift and was
+  therefore much sharper than k_alternatives' for the same midpoint
+  (relative weight ~2 % at the midpoint instead of the documented
+  50 %). It now matches the documented convention and the
+  k_alternatives implementation: weight 0.99 at zero excess, 0.5 at
+  the midpoint, 0.01 at twice the midpoint. Logistic-penalty
+  aggregate results change accordingly (flow spreads somewhat
+  farther into the envelope); exponential and equal penalties are
+  unaffected.
+
 .. rubric:: v2.7.2
 
 - **aggregate_flow: exact shortest-path envelopes fixed.** With

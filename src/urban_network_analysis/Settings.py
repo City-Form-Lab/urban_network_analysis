@@ -127,7 +127,17 @@ class Settings:
 
     flow_detour_ratio: float = 1.05           # Maximum path length as a ratio of the shortest path (1.05 = 5% detour allowed)
     flow_detour_buffer: float = 100.0           # Maximum extra distance allowed for alternative paths (in same units as network distances, e.g. meters)
-    flow_detour_mode: Literal["ratio", "buffer", "min"] = "ratio"
+    # Detour budget rule per OD pair (shortest cost d):
+    #   "ratio"  — budget = d * flow_detour_ratio
+    #   "buffer" — budget = d + flow_detour_buffer
+    #   "min"    — the tighter of the two
+    #   "power"  — budget = d + gamma * d**alpha  (sub-linear excess:
+    #              relative detour tolerance declines with trip length,
+    #              matching observed GPS route-choice behavior; ratio and
+    #              buffer settings are inert in this mode)
+    flow_detour_mode: Literal["ratio", "buffer", "min", "power"] = "ratio"
+    flow_detour_power_gamma: float = 3.5      # "power" mode coefficient (units: meters^(1-alpha))
+    flow_detour_power_alpha: float = 0.55     # "power" mode exponent in [0, 1]; 1 ~ ratio-like, 0 ~ buffer-like
 
     # =========================================================
     # v2.4.3: DECAY MODEL FOR TRIP GENERATION
@@ -197,7 +207,19 @@ class Settings:
 
     # Decouple path-penalty decay from OD-level gravity decay.
     flow_route_enumeration_beta: float = 0.0
-    flow_route_enumeration_logistic_midpoint: float = 150.0
+    # Logistic path-penalty midpoint: the EXCESS path cost (beyond the
+    # OD pair's shortest cost) at which a route's split weight = 0.5;
+    # steepness is auto-derived as ln(99)/midpoint. Either:
+    #   a number — one global midpoint in cost units (legacy behavior), or
+    #   "auto"   — per-OD midpoint = flow_route_penalty_midpoint_fraction
+    #              x that pair's allowed excess (budget - shortest cost),
+    #              so the weight profile is identical at every trip
+    #              length: 0.99 at the shortest path, 0.5 at the fraction
+    #              point, and (with fraction 0.5) exactly 0.01 at the
+    #              detour-budget edge — the soft penalty fades out right
+    #              where admissibility ends, for any flow_detour_mode.
+    flow_route_enumeration_logistic_midpoint: float | str = 150.0
+    flow_route_penalty_midpoint_fraction: float = 0.5  # kappa, used when midpoint = "auto"
 
     flow_origin_weights: bool = True          # Scale contributions by origin weight
     flow_destination_weights: bool = True     # Use destination weights in gravity-based trip probability (Huff model)
@@ -610,6 +632,31 @@ class Settings:
         buf = float(self.flow_detour_buffer)
         if buf < 0.0:
             errors.append(f"flow_detour_buffer must be >= 0, got {buf}")
+
+        gamma = float(self.flow_detour_power_gamma)
+        alpha = float(self.flow_detour_power_alpha)
+        if gamma < 0.0:
+            errors.append(f"flow_detour_power_gamma must be >= 0, got {gamma}")
+        if not (0.0 <= alpha <= 1.0):
+            errors.append(f"flow_detour_power_alpha must be in [0, 1], got {alpha}")
+
+        mp = self.flow_route_enumeration_logistic_midpoint
+        if isinstance(mp, str):
+            if mp.strip().lower() != "auto":
+                errors.append(
+                    "flow_route_enumeration_logistic_midpoint must be a "
+                    f"positive number or 'auto', got {mp!r}"
+                )
+            kappa = float(self.flow_route_penalty_midpoint_fraction)
+            if kappa <= 0.0:
+                errors.append(
+                    "flow_route_enumeration_logistic_midpoint='auto' requires "
+                    f"flow_route_penalty_midpoint_fraction > 0, got {kappa}"
+                )
+        elif float(mp) < 0.0:
+            errors.append(
+                f"flow_route_enumeration_logistic_midpoint must be >= 0, got {mp}"
+            )
 
         if (self.flow_decay
                 and self.flow_decay_method == 'closest'
