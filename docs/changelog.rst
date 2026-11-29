@@ -3,7 +3,7 @@ Changelog
 
 This page will track changes in future UNA releases.
 
-.. rubric:: Unreleased (feature branch: power-detour-mode)
+.. rubric:: v2.8.0
 
 - **Power-law detour envelopes.** New ``flow_detour_mode = "power"``
   sets each OD pair's allowed detour *excess* to
