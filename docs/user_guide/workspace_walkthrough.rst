@@ -273,12 +273,14 @@ mathematically shortest route — the Flow engine emulates this by finding
 shortest path. ``1.15`` means "consider paths up to 15 % longer than the
 shortest." ``1.0`` disables alternatives entirely (shortest path only).
 
-**flow_detour_mode** — one of ``"ratio"``, ``"buffer"``, or ``"min"``.
-The ``"min"`` mode combines a proportional ratio with an absolute buffer
-(``flow_detour_buffer``) and uses the tighter of the two. Recommended
-for realistic pedestrian modeling: the buffer prevents absurd
-multi-kilometer detours on very short trips, and the ratio prevents
-proportionally sensible detours from being clipped on long trips.
+**flow_detour_mode** — one of ``"ratio"``, ``"buffer"``, ``"min"``, or
+``"power"``. ``"min"`` uses the tighter of the proportional ratio and
+the absolute buffer (``flow_detour_buffer``), keeping envelopes
+conservative. ``"power"`` sets the allowed excess to
+``flow_detour_power_gamma × shortest^flow_detour_power_alpha``, so
+the relative detour tolerance declines smoothly with trip length —
+generous on short trips, proportionally tighter on long ones —
+matching observed pedestrian route-choice behavior.
 
 **flow_n_alternatives** — how many alternative paths to enumerate per OD
 pair before stopping. Higher values find more back-alley routes at the
