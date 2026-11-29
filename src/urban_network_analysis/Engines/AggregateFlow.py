@@ -573,16 +573,35 @@ class AggregateFlow(Base):
             elif weight < G[virtual_node][net_node]["weight"]:
                 G[virtual_node][net_node].update(weight=weight, id=edge_id, dir=dir_bit)
 
-    def _build_digraph(self, elevation=False, elevation_penalty=4.0):
+    def _build_digraph(self, elevation=False, elevation_penalty=4.0,
+                       origin_index=None, dest_index=None):
         """Network arcs + destination virtual nodes + origin virtual
         nodes, all in one DiGraph. Origins are added AFTER destinations
         so node indices are [0, n_net) network, [n_net, n_net+n_dest)
-        destinations, [n_net+n_dest, n_net+n_dest+n_orig) origins."""
+        destinations, [n_net+n_dest, n_net+n_dest+n_orig) origins.
+
+        ``origin_index`` and ``dest_index`` select positions in the
+        loaded point layers, in virtual-node order. Defaults are every
+        point. ``_n_origins``, ``_n_destinations``, and
+        ``_first_origin_node`` describe this CSR, not the full layers.
+        """
         net   = self.topology.network
         dest  = self.topology.destinations
         orig  = self.topology.origins
         n_net  = self._n_network_nodes
-        n_dest = self._n_destinations
+        if origin_index is None:
+            origin_index = np.arange(len(orig.node_weight), dtype=np.int64)
+        else:
+            origin_index = np.asarray(origin_index, dtype=np.int64)
+        if dest_index is None:
+            dest_index = np.arange(len(dest.node_weight), dtype=np.int64)
+        else:
+            dest_index = np.asarray(dest_index, dtype=np.int64)
+        n_dest = int(dest_index.shape[0])
+        n_orig = int(origin_index.shape[0])
+        self._n_destinations = n_dest
+        self._n_origins = n_orig
+        self._first_origin_node = n_net + n_dest
         has_z    = (net.z is not None) and elevation
         z_values = net.z if has_z else None
 
@@ -616,8 +635,9 @@ class AggregateFlow(Base):
         d_corr_start, d_corr_end = self.topology.get_partial_edge_corrections(
             dest, for_origins=False
         )
-        for d_pos in range(n_dest):
-            d_node  = n_net + d_pos
+        for local_d, d_pos in enumerate(dest_index):
+            d_pos   = int(d_pos)
+            d_node  = n_net + local_d
             d_start = int(dest.edge_start_node[d_pos])
             d_end   = int(dest.edge_end_node[d_pos])
             near_id = int(dest.nearest_edge_id[d_pos])
@@ -637,16 +657,13 @@ class AggregateFlow(Base):
         # origin from wandering INTO another origin's virtual node
         # (which would happen with bidirectional=True in a batch where
         # multiple origin virtual nodes coexist in the CSR).
-        n_orig = int(len(orig.node_weight))
-        self._n_origins         = n_orig
-        self._first_origin_node = n_net + n_dest   # index of first V_o
-
         o_corr_start, o_corr_end = self.topology.get_partial_edge_corrections(
             orig, for_origins=True
         )
 
-        for o_pos in range(n_orig):
-            o_node  = self._first_origin_node + o_pos
+        for local_o, o_pos in enumerate(origin_index):
+            o_pos   = int(o_pos)
+            o_node  = self._first_origin_node + local_o
             o_start = int(orig.edge_start_node[o_pos])
             o_end   = int(orig.edge_end_node[o_pos])
             near_id = int(orig.nearest_edge_id[o_pos])
@@ -718,6 +735,72 @@ class AggregateFlow(Base):
         )
         self._csr_rev = self._csr_fwd.T.tocsr()
 
+    def _run_od_batch(self, ns, origin_index, dest_index, paired_only: bool) -> None:
+        """Build this batch's CSR, run its pairs, and add into the flow arrays.
+
+        ``paired_only`` keeps the single-pass shortcut that skips
+        destinations nobody named. A batch's destinations are already
+        that set, so the mask (sized to the full layer) must not be
+        applied to the smaller CSR.
+        """
+        self._build_digraph(
+            elevation=ns["elevation"],
+            elevation_penalty=ns["elevation_penalty"],
+            origin_index=origin_index,
+            dest_index=dest_index,
+        )
+        t_csr = time.perf_counter()
+        self._build_csr()
+        self.logger.log(
+            "AggregateFlow",
+            f"CSR build: {time.perf_counter()-t_csr:.2f}s "
+            f"(n_arcs={int(len(self._csr_indices))})", v=1,
+        )
+        # The searches read the CSR. Drop the NetworkX graph before them.
+        self._digraph = None
+
+        if ns["use_turns"]:
+            t_lg = time.perf_counter()
+            self._build_line_graph_turns(ns)
+            self.logger.log(
+                "AggregateFlow",
+                f"Line graph (turn-aware): {self._lg_n_states:,} states, "
+                f"{int(self._lg_indices.shape[0]):,} transitions, "
+                f"built in {time.perf_counter()-t_lg:.2f}s "
+                f"(threshold={ns['turn_thresh']:.0f} deg, "
+                f"penalty={ns['turn_amt']:.1f}).",
+                v=1,
+            )
+            t_bwd = time.perf_counter()
+            dest_grad_sparse = self._precompute_dest_gradients_turns(
+                ns, paired_only=paired_only,
+            )
+            self.logger.log(
+                "AggregateFlow",
+                f"Backward gradients (turn-aware): {self._n_destinations} "
+                f"destinations in {time.perf_counter()-t_bwd:.2f}s "
+                f"(limit={self._gradient_limit(ns):.0f}).",
+                v=1,
+            )
+            self._process_origins_aggregate_turns(
+                dest_grad_sparse, ns, origin_index, dest_index,
+            )
+        else:
+            t_bwd = time.perf_counter()
+            dest_grad_sparse = self._precompute_dest_gradients(
+                ns, paired_only=paired_only,
+            )
+            self.logger.log(
+                "AggregateFlow",
+                f"Backward gradients: {self._n_destinations} destinations "
+                f"in {time.perf_counter()-t_bwd:.2f}s "
+                f"(limit={self._gradient_limit(ns):.0f}).",
+                v=1,
+            )
+            self._process_origins_aggregate(
+                dest_grad_sparse, ns, origin_index, dest_index,
+            )
+
     def Centrality(self, settings) -> None:
         """Compute per-edge aggregate flow. Populates self.edge_flow*."""
         ns = self._prepare_params(settings)
@@ -776,20 +859,8 @@ class AggregateFlow(Base):
                 "for shortest-route preference.", v=1,
             )
 
-        self._build_digraph(
-            elevation=ns["elevation"],
-            elevation_penalty=ns["elevation_penalty"],
-        )
-
-        t_csr = time.perf_counter()
-        self._build_csr()
-        self.logger.log(
-            "AggregateFlow",
-            f"CSR build: {time.perf_counter()-t_csr:.2f}s "
-            f"(n_arcs={int(len(self._csr_indices))})", v=1,
-        )
-
-        # Result buffers.
+        # Result buffers. Batches add into these; they are network-sized
+        # and do not grow with the number of pairs.
         n_edges = int(len(self.topology.network.geometry))
         n_net   = self._n_network_nodes
         self.edge_flow_AB = np.zeros(n_edges, dtype=np.float64)
@@ -803,49 +874,28 @@ class AggregateFlow(Base):
         self._elastic_knn      = None
         self._elastic_factors  = None
 
-        if ns["use_turns"]:
-            # ---- TURN-AWARE PATH (line graph / arc states) -----------
-            # Completely separate from the turns=False pipeline below:
-            # nothing in the node-graph path is touched by this branch.
-            t_lg = time.perf_counter()
-            self._build_line_graph_turns(ns)
+        n_orig = int(len(self.topology.origins.node_weight))
+        self._batch_progress = {"done": 0, "total": n_orig, "t0": None}
+        batches, one_pass = self._od_batches(ns, settings)
+        if not one_pass:
             self.logger.log(
                 "AggregateFlow",
-                f"Line graph (turn-aware): {self._lg_n_states:,} states, "
-                f"{int(self._lg_indices.shape[0]):,} transitions, "
-                f"built in {time.perf_counter()-t_lg:.2f}s "
-                f"(threshold={ns['turn_thresh']:.0f} deg, "
-                f"penalty={ns['turn_amt']:.1f}).",
+                f"Assigned pairs: {n_orig:,} origins in {len(batches)} "
+                f"batches of up to {int(settings.flow_od_batch_size)}.",
                 v=1,
             )
-
-            t_bwd = time.perf_counter()
-            dest_grad_sparse = self._precompute_dest_gradients_turns(ns)
-            self.logger.log(
-                "AggregateFlow",
-                f"Backward gradients (turn-aware): {self._n_destinations} "
-                f"destinations in {time.perf_counter()-t_bwd:.2f}s "
-                f"(limit={self._gradient_limit(ns):.0f}).",
-                v=1,
+        for batch_i, (origin_index, dest_index) in enumerate(batches):
+            if not one_pass:
+                self.logger.log(
+                    "AggregateFlow",
+                    f"OD batch {batch_i + 1}/{len(batches)}: "
+                    f"{len(origin_index):,} origins, "
+                    f"{len(dest_index):,} destinations.",
+                    v=1,
+                )
+            self._run_od_batch(
+                ns, origin_index, dest_index, paired_only=one_pass,
             )
-
-            self._process_origins_aggregate_turns(dest_grad_sparse, ns)
-        else:
-            # ---- NODE-GRAPH PATH (unchanged) -------------------------
-            # Precompute backward Dijkstras (distances + predecessor
-            # trees) from destination virtual nodes.
-            t_bwd = time.perf_counter()
-            dest_grad_sparse = self._precompute_dest_gradients(ns)
-            self.logger.log(
-                "AggregateFlow",
-                f"Backward gradients: {self._n_destinations} destinations "
-                f"in {time.perf_counter()-t_bwd:.2f}s "
-                f"(limit={self._gradient_limit(ns):.0f}).",
-                v=1,
-            )
-
-            # Origin loop.
-            self._process_origins_aggregate(dest_grad_sparse, ns)
 
         # Assemble undirected edge_flow.
         self.edge_flow = self.edge_flow_AB + self.edge_flow_BA
@@ -941,6 +991,82 @@ class AggregateFlow(Base):
             return np.zeros(0, dtype=np.int32)
         return allowed
 
+    def _local_allowed(self, o_global: int, dest_lookup: np.ndarray) -> np.ndarray:
+        """Destination positions in the current CSR for this origin.
+
+        ``dest_lookup[global_dest]`` is that destination's row in the
+        batch graph, or -1 when the destination is not in this batch.
+        The stored id index is not modified.
+        """
+        allowed = self._assigned_match(o_global)
+        if allowed.size == 0:
+            return allowed
+        local = dest_lookup[allowed]
+        return local[local >= 0]
+
+    def _batch_indices(self, origin_index, dest_index, assigned: bool):
+        """Layer positions for this CSR, plus a global-to-local dest map.
+
+        The map is built only for assigned routing. ``-1`` means that
+        destination is not a virtual node in the current graph.
+        """
+        origins = self.topology.origins
+        dest = self.topology.destinations
+        if origin_index is None:
+            origin_index = np.arange(len(origins.node_weight), dtype=np.int64)
+        else:
+            origin_index = np.asarray(origin_index, dtype=np.int64)
+        if dest_index is None:
+            dest_index = np.arange(len(dest.node_weight), dtype=np.int64)
+        else:
+            dest_index = np.asarray(dest_index, dtype=np.int64)
+        lookup = None
+        if assigned:
+            lookup = np.full(len(dest.node_weight), -1, dtype=np.int32)
+            if dest_index.size:
+                lookup[dest_index] = np.arange(dest_index.size, dtype=np.int32)
+        return origin_index, dest_index, lookup
+
+    def _dest_positions_for_origins(self, origin_positions: np.ndarray) -> np.ndarray:
+        """Destinations named by these origins, in ascending position."""
+        n_dest = int(len(self.topology.destinations.node_weight))
+        mask = np.zeros(n_dest, dtype=bool)
+        for o_pos in origin_positions:
+            allowed = self._assigned_match(int(o_pos))
+            if allowed.size:
+                mask[allowed] = True
+        return np.flatnonzero(mask).astype(np.int64)
+
+    def _od_batches(self, ns, settings):
+        """Origin/destination positions for each graph build.
+
+        Returns ``(batches, one_pass)``. ``one_pass`` is the full point
+        layers in a single graph. A positive ``flow_od_batch_size``
+        splits assigned origins; all-pairs runs stay one pass.
+        """
+        n_orig = int(len(self.topology.origins.node_weight))
+        n_dest = int(len(self.topology.destinations.node_weight))
+        full_o = np.arange(n_orig, dtype=np.int64)
+        full_d = np.arange(n_dest, dtype=np.int64)
+        size = int(settings.flow_od_batch_size)
+        if size <= 0 or not ns["assigned_routing"]:
+            if size > 0 and not ns["assigned_routing"]:
+                self.logger.log(
+                    "AggregateFlow",
+                    f"flow_od_batch_size={size} applies to assigned pairs "
+                    "only. origin_destination_id_column and "
+                    "destination_id_column are not both set, so this run "
+                    "is one pass over every origin and destination.",
+                    v=1,
+                )
+            return [(full_o, full_d)], True
+
+        batches = []
+        for start in range(0, n_orig, size):
+            o_idx = full_o[start:start + size]
+            batches.append((o_idx, self._dest_positions_for_origins(o_idx)))
+        return batches, False
+
     def _note_assigned(self, kind: str) -> None:
         with self._assigned_stats_lock:
             self._assigned_stats[kind] += 1
@@ -1003,7 +1129,7 @@ class AggregateFlow(Base):
         pred_out = np.concatenate(pred_parts) if pred_parts else np.zeros(0, np.int32)
         return indptr, nodes, dist_out, pred_out
 
-    def _precompute_dest_gradients(self, ns):
+    def _precompute_dest_gradients(self, ns, paired_only=True):
         """Bounded backward Dijkstra from every destination virtual node.
 
         Returns a SPARSE gradient structure (indptr, nodes, dist, pred):
@@ -1022,9 +1148,12 @@ class AggregateFlow(Base):
         limit    = self._gradient_limit(ns)
         dest_nodes = np.arange(n_net, n_net + n_dest, dtype=np.int64)
 
-        # Assigned routing: search only destinations some origin names.
-        # The all-pairs loop below is unchanged when the mask is absent.
-        active = getattr(self.topology.destinations, "paired_anywhere", None)
+        # Assigned routing on a full-layer CSR: search only destinations
+        # some origin names. A batch CSR already contains just those
+        # destinations, and the full-layer mask would not match it.
+        active = None
+        if paired_only:
+            active = getattr(self.topology.destinations, "paired_anywhere", None)
         if active is not None:
             indptr, nodes, dist, pred = self._gradients_for_active(
                 self._csr_rev, dest_nodes, limit, active,
@@ -1077,15 +1206,24 @@ class AggregateFlow(Base):
     # ------------------------------------------------------------------
     # Origin driver.
     # ------------------------------------------------------------------
-    def _process_origins_aggregate(self, dest_grad_sparse, ns) -> None:
-        """Loop over origins; per-OD run the via-arc loading kernel."""
+    def _process_origins_aggregate(self, dest_grad_sparse, ns,
+                                   origin_index=None, dest_index=None) -> None:
+        """Loop over origins; per-OD run the via-arc loading kernel.
+
+        ``origin_index`` and ``dest_index`` follow this CSR's virtual
+        nodes. Defaults are every loaded origin and destination.
+        """
         g_indptr, g_nodes, g_dist, g_pred = dest_grad_sparse
         n_total_nodes = self._csr_indptr.shape[0] - 1
         n_net       = self._n_network_nodes
-        n_dest      = self._n_destinations
         origins     = self.topology.origins
         dest        = self.topology.destinations
-        n_origins   = int(len(origins.node_weight))
+        origin_index, dest_index, dest_lookup = self._batch_indices(
+            origin_index, dest_index, ns["assigned_routing"],
+        )
+        n_origins   = int(origin_index.shape[0])
+        n_dest      = int(dest_index.shape[0])
+        n_origins_all = int(self._batch_progress["total"])
 
         # Decay-curve id for the via-arc weighting.
         curve_name = ns["path_penalty"]
@@ -1106,9 +1244,9 @@ class AggregateFlow(Base):
         decay_curve_dcy   = ns["decay_curve"]
         use_o_weights     = bool(ns["use_o_weights"])
         use_d_weights     = bool(ns["use_d_weights"])
-        dest_weights      = np.asarray(dest.node_weight, dtype=np.float64)
+        dest_weights      = np.asarray(dest.node_weight, dtype=np.float64)[dest_index]
         dest_node_ids     = np.arange(n_net, n_net + n_dest, dtype=np.int64)
-        dest_edge_ids     = np.asarray(dest.nearest_edge_id, dtype=np.int64)
+        dest_edge_ids     = np.asarray(dest.nearest_edge_id, dtype=np.int64)[dest_index]
 
         mode   = ns["mode"]
         ratio  = float(ns["ratio"])
@@ -1140,8 +1278,7 @@ class AggregateFlow(Base):
 
         # Progress tracking (~100 log lines over the run, thread-safe).
         progress_lock = threading.Lock()
-        n_done        = [0]                          # boxed for closure
-        log_every     = max(1, n_origins // 100)
+        log_every     = max(1, n_origins_all // 100)
 
         def _process_stripe(slot: int) -> None:
             """Process origins assigned to this thread via static striping."""
@@ -1156,7 +1293,8 @@ class AggregateFlow(Base):
             pd_buf = np.full(n_total_nodes, -9999, dtype=np.int32)
 
             for o_pos in range(slot, n_origins, n_threads):
-                o_weight = float(origins.node_weight[o_pos])
+                g_o = int(origin_index[o_pos])
+                o_weight = float(origins.node_weight[g_o])
                 if use_o_weights and o_weight == 0.0:
                     # Empty-weight origin — still counts as processed for
                     # progress bookkeeping.
@@ -1169,7 +1307,7 @@ class AggregateFlow(Base):
                     # skip the forward search entirely.
                     allowed = None
                     if ns["assigned_routing"]:
-                        allowed = self._assigned_match(o_pos)
+                        allowed = self._local_allowed(g_o, dest_lookup)
                         if allowed.size == 0:
                             self._note_assigned("no_match")
                             allowed = None
@@ -1178,7 +1316,7 @@ class AggregateFlow(Base):
                         # Origin virtual node index (added to CSR by
                         # _build_digraph) and the origin snap edge id.
                         origin_virtual = self._first_origin_node + o_pos
-                        o_edge_id      = int(origins.nearest_edge_id[o_pos])
+                        o_edge_id      = int(origins.nearest_edge_id[g_o])
 
                         # Forward Dijkstra from the origin virtual node
                         # (single source, bounded by the gradient limit)
@@ -1261,26 +1399,37 @@ class AggregateFlow(Base):
                 # Progress update — cheap counter increment under lock,
                 # periodic log line with rate + ETA.
                 with progress_lock:
-                    n_done[0] += 1
-                    done = n_done[0]
-                    if done % log_every == 0 or done == n_origins:
+                    self._batch_progress["done"] += 1
+                    done = self._batch_progress["done"]
+                    total = self._batch_progress["total"]
+                    if done % log_every == 0 or done == total:
                         elapsed = time.perf_counter() - t_loop
                         rate    = done / elapsed if elapsed > 0 else 0.0
-                        eta_min = (n_origins - done) / rate / 60.0 if rate > 0 else 0.0
+                        eta_min = (total - done) / rate / 60.0 if rate > 0 else 0.0
                         self.logger.log(
                             "AggregateFlow",
-                            f"  origin {done:,}/{n_origins:,} "
-                            f"({100.0*done/n_origins:.1f}%, "
+                            f"  origin {done:,}/{total:,} "
+                            f"({100.0*done/total:.1f}%, "
                             f"{rate:.0f}/s, ETA {eta_min:.1f} min)",
                             v=1,
                         )
 
-        self.logger.log(
-            "AggregateFlow",
-            f"Origin loop: {n_origins:,} origins across {n_threads} thread(s) "
-            f"(static striped assignment).", v=1,
-        )
-        t_loop = time.perf_counter()
+        if n_origins == n_origins_all:
+            loop_msg = (
+                f"Origin loop: {n_origins:,} origins across {n_threads} thread(s) "
+                f"(static striped assignment)."
+            )
+        else:
+            loop_msg = (
+                f"Origin loop: {n_origins:,} origins in this batch "
+                f"({n_origins_all:,} overall) across {n_threads} thread(s) "
+                f"(static striped assignment)."
+            )
+        self.logger.log("AggregateFlow", loop_msg, v=1)
+        t_batch = time.perf_counter()
+        if self._batch_progress["t0"] is None:
+            self._batch_progress["t0"] = t_batch
+        t_loop = self._batch_progress["t0"]
         if n_threads == 1:
             # Fast-path — avoid thread-pool spawn overhead for tiny runs.
             _process_stripe(0)
@@ -1302,12 +1451,19 @@ class AggregateFlow(Base):
         n_gap     = sum(local_n_gap)
         worst_gap = max(local_worst) if local_worst else 0.0
 
-        self.logger.log(
-            "AggregateFlow",
-            f"Origin loop: {n_origins:,} origins in "
-            f"{time.perf_counter()-t_loop:.2f}s ({n_threads} thread(s)).",
-            v=1,
-        )
+        if n_origins == n_origins_all:
+            done_msg = (
+                f"Origin loop: {n_origins:,} origins in "
+                f"{time.perf_counter()-t_batch:.2f}s ({n_threads} thread(s))."
+            )
+        else:
+            done_msg = (
+                f"Origin loop: {n_origins:,} origins in this batch in "
+                f"{time.perf_counter()-t_batch:.2f}s "
+                f"({self._batch_progress['done']:,}/{n_origins_all:,} overall, "
+                f"{n_threads} thread(s))."
+            )
+        self.logger.log("AggregateFlow", done_msg, v=1)
         if n_gap > 0:
             self.logger.log(
                 "AggregateFlow",
@@ -1371,7 +1527,7 @@ class AggregateFlow(Base):
         )
         self._lg_rev = self._lg_fwd.T.tocsr()
 
-    def _precompute_dest_gradients_turns(self, ns):
+    def _precompute_dest_gradients_turns(self, ns, paired_only=True):
         """Bounded backward Dijkstra from every destination STATE on the
         reversed line graph. Same sparse (indptr, states, dist, pred)
         layout and chunking strategy as the node-graph version."""
@@ -1380,7 +1536,9 @@ class AggregateFlow(Base):
         limit    = self._gradient_limit(ns)
         d_states = self._lg_d_states
 
-        active = getattr(self.topology.destinations, "paired_anywhere", None)
+        active = None
+        if paired_only:
+            active = getattr(self.topology.destinations, "paired_anywhere", None)
         if active is not None:
             indptr, nodes, dist, pred = self._gradients_for_active(
                 self._lg_rev, d_states, limit, active,
@@ -1427,17 +1585,22 @@ class AggregateFlow(Base):
         )
         return indptr, nodes, dist, pred
 
-    def _process_origins_aggregate_turns(self, dest_grad_sparse, ns) -> None:
+    def _process_origins_aggregate_turns(self, dest_grad_sparse, ns,
+                                         origin_index=None, dest_index=None) -> None:
         """Origin loop for the turn-aware pipeline. Structure mirrors
         ``_process_origins_aggregate``; only the search space (line
         graph) and the kernel differ."""
         g_indptr, g_nodes, g_dist, g_pred = dest_grad_sparse
         n_states  = self._lg_n_states
         n_net     = self._n_network_nodes
-        n_dest    = self._n_destinations
         origins   = self.topology.origins
         dest      = self.topology.destinations
-        n_origins = int(len(origins.node_weight))
+        origin_index, dest_index, dest_lookup = self._batch_indices(
+            origin_index, dest_index, ns["assigned_routing"],
+        )
+        n_origins = int(origin_index.shape[0])
+        n_dest    = int(dest_index.shape[0])
+        n_origins_all = int(self._batch_progress["total"])
 
         curve_name = ns["path_penalty"]
         if curve_name == "equal":
@@ -1456,8 +1619,8 @@ class AggregateFlow(Base):
         decay_curve_dcy   = ns["decay_curve"]
         use_o_weights     = bool(ns["use_o_weights"])
         use_d_weights     = bool(ns["use_d_weights"])
-        dest_weights      = np.asarray(dest.node_weight, dtype=np.float64)
-        dest_edge_ids     = np.asarray(dest.nearest_edge_id, dtype=np.int64)
+        dest_weights      = np.asarray(dest.node_weight, dtype=np.float64)[dest_index]
+        dest_edge_ids     = np.asarray(dest.nearest_edge_id, dtype=np.int64)[dest_index]
         d_states          = self._lg_d_states
 
         mode   = ns["mode"]
@@ -1485,8 +1648,7 @@ class AggregateFlow(Base):
         local_worst = [0.0] * n_threads
 
         progress_lock = threading.Lock()
-        n_done        = [0]
-        log_every     = max(1, n_origins // 100)
+        log_every     = max(1, n_origins_all // 100)
 
         def _process_stripe(slot: int) -> None:
             buf_AB   = local_AB[slot]
@@ -1496,7 +1658,8 @@ class AggregateFlow(Base):
             pd_buf = np.full(n_states, -9999, dtype=np.int32)
 
             for o_pos in range(slot, n_origins, n_threads):
-                o_weight = float(origins.node_weight[o_pos])
+                g_o = int(origin_index[o_pos])
+                o_weight = float(origins.node_weight[g_o])
                 if use_o_weights and o_weight == 0.0:
                     pass
                 else:
@@ -1505,14 +1668,14 @@ class AggregateFlow(Base):
 
                     allowed = None
                     if ns["assigned_routing"]:
-                        allowed = self._assigned_match(o_pos)
+                        allowed = self._local_allowed(g_o, dest_lookup)
                         if allowed.size == 0:
                             self._note_assigned("no_match")
                             allowed = None
 
                     if allowed is not None or not ns["assigned_routing"]:
                         o_state   = int(self._lg_o_states[o_pos])
-                        o_edge_id = int(origins.nearest_edge_id[o_pos])
+                        o_edge_id = int(origins.nearest_edge_id[g_o])
 
                         d_o, pred_o = _scipy_dijkstra(
                             self._lg_fwd, directed=True,
@@ -1583,26 +1746,36 @@ class AggregateFlow(Base):
                                         local_worst[slot] = gap
 
                 with progress_lock:
-                    n_done[0] += 1
-                    done = n_done[0]
-                    if done % log_every == 0 or done == n_origins:
+                    self._batch_progress["done"] += 1
+                    done = self._batch_progress["done"]
+                    total = self._batch_progress["total"]
+                    if done % log_every == 0 or done == total:
                         elapsed = time.perf_counter() - t_loop
                         rate    = done / elapsed if elapsed > 0 else 0.0
-                        eta_min = (n_origins - done) / rate / 60.0 if rate > 0 else 0.0
+                        eta_min = (total - done) / rate / 60.0 if rate > 0 else 0.0
                         self.logger.log(
                             "AggregateFlow",
-                            f"  origin {done:,}/{n_origins:,} "
-                            f"({100.0*done/n_origins:.1f}%, "
+                            f"  origin {done:,}/{total:,} "
+                            f"({100.0*done/total:.1f}%, "
                             f"{rate:.0f}/s, ETA {eta_min:.1f} min) [turns]",
                             v=1,
                         )
 
-        self.logger.log(
-            "AggregateFlow",
-            f"Origin loop (turn-aware): {n_origins:,} origins across "
-            f"{n_threads} thread(s).", v=1,
-        )
-        t_loop = time.perf_counter()
+        if n_origins == n_origins_all:
+            loop_msg = (
+                f"Origin loop (turn-aware): {n_origins:,} origins across "
+                f"{n_threads} thread(s)."
+            )
+        else:
+            loop_msg = (
+                f"Origin loop (turn-aware): {n_origins:,} origins in this batch "
+                f"({n_origins_all:,} overall) across {n_threads} thread(s)."
+            )
+        self.logger.log("AggregateFlow", loop_msg, v=1)
+        t_batch = time.perf_counter()
+        if self._batch_progress["t0"] is None:
+            self._batch_progress["t0"] = t_batch
+        t_loop = self._batch_progress["t0"]
         if n_threads == 1:
             _process_stripe(0)
         else:
@@ -1621,12 +1794,19 @@ class AggregateFlow(Base):
         n_gap     = sum(local_n_gap)
         worst_gap = max(local_worst) if local_worst else 0.0
 
-        self.logger.log(
-            "AggregateFlow",
-            f"Origin loop (turn-aware): {n_origins:,} origins in "
-            f"{time.perf_counter()-t_loop:.2f}s ({n_threads} thread(s)).",
-            v=1,
-        )
+        if n_origins == n_origins_all:
+            done_msg = (
+                f"Origin loop (turn-aware): {n_origins:,} origins in "
+                f"{time.perf_counter()-t_batch:.2f}s ({n_threads} thread(s))."
+            )
+        else:
+            done_msg = (
+                f"Origin loop (turn-aware): {n_origins:,} origins in this batch in "
+                f"{time.perf_counter()-t_batch:.2f}s "
+                f"({self._batch_progress['done']:,}/{n_origins_all:,} overall, "
+                f"{n_threads} thread(s))."
+            )
+        self.logger.log("AggregateFlow", done_msg, v=1)
         if n_gap > 0:
             self.logger.log(
                 "AggregateFlow",

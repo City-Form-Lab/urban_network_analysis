@@ -125,6 +125,13 @@ class Settings:
     #                      k_alternatives becomes infeasible.
     flow_engine: Literal["k_alternatives", "aggregate_flow"] = "aggregate_flow"
 
+    # Origins per batch for aggregate_flow when both id columns are set.
+    # 0 runs every origin in one pass. A positive value splits those
+    # assigned origins into batches of that size; each batch's graph
+    # holds only those origins and the destinations they name, and the
+    # edge flows are summed in memory. Ignored for all-pairs runs.
+    flow_od_batch_size: int = 0
+
     flow_detour_ratio: float = 1.05           # Maximum path length as a ratio of the shortest path (1.05 = 5% detour allowed)
     flow_detour_buffer: float = 100.0           # Maximum extra distance allowed for alternative paths (in same units as network distances, e.g. meters)
     flow_detour_mode: Literal["ratio", "buffer", "min"] = "ratio"
@@ -634,6 +641,12 @@ class Settings:
                 f"fa_problem_type='{self.fa_problem_type}' "
                 f"(0 = evaluate the existing facilities only); "
                 f"got {self.fa_new_facilities}."
+            )
+
+        if int(self.flow_od_batch_size) < 0:
+            errors.append(
+                f"flow_od_batch_size must be >= 0 (0 = one pass over every "
+                f"origin), got {self.flow_od_batch_size}."
             )
 
         k_new = int(self.flow_k_nearest_destinations)
