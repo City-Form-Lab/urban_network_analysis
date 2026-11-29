@@ -406,6 +406,9 @@ class Settings:
 
         valid_fields = {f.name: f for f in _dc.fields(self)}
         for key, raw in row.items():
+            # Tolerate stray whitespace / line breaks in CSV headers
+            # (easily introduced when editing pairing tables by hand).
+            key = str(key).strip()
             if key not in valid_fields:
                 continue
             if raw is None or str(raw).strip() in ('', 'nan', 'NaN', 'NaT'):
@@ -426,8 +429,10 @@ class Settings:
                 elif default is not _dc.MISSING and isinstance(default, bool):
                     s = str(raw).strip().lower()
                     value = s in ('true', 't', '1', 'yes', 'y')
-                elif key == 'flow_gravity_cap':
-                    # Accepts a number or a percentile string ("p95", "max").
+                elif key in ('flow_gravity_cap',
+                             'flow_route_enumeration_logistic_midpoint'):
+                    # Dual-type fields: a number, or a string mode
+                    # ("p95"/"max" for the cap, "auto" for the midpoint).
                     s = str(raw).strip()
                     try:
                         value = float(s)
