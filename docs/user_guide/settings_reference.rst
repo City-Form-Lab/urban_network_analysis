@@ -571,15 +571,43 @@ method. Both flow engines honor the same detour envelope.
 
 .. py:data:: flow_detour_mode
 
-   :Type: ``one of "ratio" | "buffer" | "min"``
+   :Type: ``one of "ratio" | "buffer" | "min" | "power"``
    :Default: ``"ratio"``
 
    How to compute the detour envelope: ``"ratio"`` uses
    ``flow_detour_ratio`` alone, ``"buffer"`` uses ``flow_detour_buffer``
-   alone, ``"min"`` uses the tighter of the two. ``"min"`` is
-   recommended for realistic pedestrian modeling — the buffer prevents
-   absurd long detours for very short trips, and the ratio prevents
-   proportionally sensible detours from being clipped on long trips.
+   alone, ``"min"`` uses the tighter of the two, and ``"power"``
+   sets the allowed *excess* to a sub-linear power of the shortest
+   cost: ``budget = d + gamma * d^alpha``. In ``"power"`` mode the
+   *relative* detour tolerance declines smoothly with trip length
+   while the absolute slack keeps growing — the shape observed in GPS
+   route-choice data, where short trips tolerate large percentage
+   detours and long trips only small ones. ``flow_detour_ratio`` and
+   ``flow_detour_buffer`` are inert in ``"power"`` mode.
+
+.. py:data:: flow_detour_power_gamma
+
+   :Type: ``float``
+   :Default: ``3.5``
+
+   Coefficient of the ``"power"`` detour envelope (units:
+   meters\ :sup:`1-alpha`). With the defaults (``gamma=3.5``,
+   ``alpha=0.55``) the allowed excess is ~44 m at a 100 m trip
+   (ratio 1.44), ~160 m at 1 km (1.16), and ~550 m at 10 km (1.055).
+   Both parameters are directly estimable from observed routes by
+   regressing log(route length − shortest length) on log(shortest
+   length); the defaults are plausible placeholders, not calibrated
+   values.
+
+.. py:data:: flow_detour_power_alpha
+
+   :Type: ``float``
+   :Default: ``0.55``
+
+   Exponent of the ``"power"`` detour envelope, in ``[0, 1]``.
+   ``1`` reproduces ratio-like behavior (excess grows linearly with
+   trip length), ``0`` reproduces buffer-like behavior (constant
+   excess); intermediate values interpolate.
 
 
 Flow — decay and trip-generation elasticity
@@ -697,12 +725,32 @@ destinations.
 
 .. py:data:: flow_route_enumeration_logistic_midpoint
 
-   :Type: ``float``
-   :Default: ``0.0``
+   :Type: ``float`` or ``"auto"``
+   :Default: ``150.0``
 
    Midpoint for the logistic path-choice penalty (when
-   ``flow_path_detour_penalty = "logistic"``). In the same units as
-   detour distance.
+   ``flow_path_detour_penalty = "logistic"``): the *excess* path cost
+   (beyond the OD pair's shortest cost) at which a route's split
+   weight falls to 0.5. Steepness is auto-derived as
+   ``ln(99)/midpoint``, so the weight is 0.99 at zero excess and 0.01
+   at twice the midpoint. A number applies one global midpoint in
+   cost units. ``"auto"`` derives a per-OD midpoint as
+   ``flow_route_penalty_midpoint_fraction`` × that pair's allowed
+   excess (detour budget − shortest cost), making the weight profile
+   identical at every trip length: 0.99 at the shortest path, 0.5 at
+   the fraction point, and — with fraction 0.5 — 0.01 exactly at the
+   detour-budget edge, so the soft penalty fades out right where
+   admissibility ends, for any ``flow_detour_mode``.
+
+.. py:data:: flow_route_penalty_midpoint_fraction
+
+   :Type: ``float``
+   :Default: ``0.5``
+
+   The per-OD midpoint fraction (kappa) used when
+   ``flow_route_enumeration_logistic_midpoint = "auto"``. Smaller
+   values concentrate volume more sharply on near-shortest routes;
+   larger values spread it further into the detour envelope.
 
 
 Flow — origin, destination, and directional weighting
