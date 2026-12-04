@@ -726,7 +726,7 @@ destinations.
 .. py:data:: flow_route_enumeration_logistic_midpoint
 
    :Type: ``float`` or ``"auto"``
-   :Default: ``150.0``
+   :Default: ``"auto"`` (a fixed ``150.0`` before v2.8.1)
 
    Midpoint for the logistic path-choice penalty (when
    ``flow_path_detour_penalty = "logistic"``): the *excess* path cost

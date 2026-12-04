@@ -3,6 +3,17 @@ Changelog
 
 This page will track changes in future UNA releases.
 
+.. rubric:: v2.8.1
+
+- **Per-OD logistic midpoint is now the default.**
+  ``flow_route_enumeration_logistic_midpoint`` defaults to ``"auto"``
+  (was ``150.0``): the logistic path penalty now scales to each OD
+  pair's own detour budget regardless of ``flow_detour_mode``, instead
+  of using one absolute midpoint in meters. Default logistic flow
+  results change accordingly; set the midpoint to a number (e.g.
+  ``150``) to reproduce pre-2.8.1 behavior. Tutorials 3 and 4 pin the
+  legacy value explicitly so their published figures remain exact.
+
 .. rubric:: v2.8.0
 
 - **Power-law detour envelopes.** New ``flow_detour_mode = "power"``

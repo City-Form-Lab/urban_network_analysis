@@ -210,15 +210,16 @@ class Settings:
     # Logistic path-penalty midpoint: the EXCESS path cost (beyond the
     # OD pair's shortest cost) at which a route's split weight = 0.5;
     # steepness is auto-derived as ln(99)/midpoint. Either:
-    #   a number — one global midpoint in cost units (legacy behavior), or
-    #   "auto"   — per-OD midpoint = flow_route_penalty_midpoint_fraction
+    #   a number — one global midpoint in cost units (pre-v2.8.1 default
+    #              was 150.0), or
+    #   "auto"   — (default) per-OD midpoint = flow_route_penalty_midpoint_fraction
     #              x that pair's allowed excess (budget - shortest cost),
     #              so the weight profile is identical at every trip
     #              length: 0.99 at the shortest path, 0.5 at the fraction
     #              point, and (with fraction 0.5) exactly 0.01 at the
     #              detour-budget edge — the soft penalty fades out right
     #              where admissibility ends, for any flow_detour_mode.
-    flow_route_enumeration_logistic_midpoint: float | str = 150.0
+    flow_route_enumeration_logistic_midpoint: float | str = "auto"
     flow_route_penalty_midpoint_fraction: float = 0.5  # kappa, used when midpoint = "auto"
 
     flow_origin_weights: bool = True          # Scale contributions by origin weight
