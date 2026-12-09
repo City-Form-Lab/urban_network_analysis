@@ -3,6 +3,21 @@ Changelog
 
 This page will track changes in future UNA releases.
 
+.. rubric:: Unreleased (feature branch: detours-tool)
+
+- **Detours tool.** New ``RunDetours()`` finds point pairs whose
+  shortest network route far exceeds the straight line between them
+  and writes one straight LineString per flagged pair — candidate
+  crosswalks, through-block links, and other connectivity gaps. Two
+  modes: ``detour_mode="audit"`` (default) pairs every network node
+  and segment midpoint within ``detour_pair_radius`` with no input
+  files needed; ``detour_mode="od"`` evaluates origins × destinations
+  pairs and adds ``o_weight`` / ``d_weight`` / ``criticality``
+  columns for ranking. Pairs unreachable within
+  ``detour_network_cutoff`` × straight-line are reported as such.
+  Network distances use geometric length regardless of
+  ``network_weight_column``. See :doc:`user_guide/run_detours`.
+
 .. rubric:: v2.8.1
 
 - **Per-OD logistic midpoint is now the default.**

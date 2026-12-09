@@ -518,6 +518,55 @@ class UNA:
             file_name     = self.settings.output_file_name,
         )
 
+    def RunDetours(self) -> None:
+        """Find point pairs whose network route far exceeds the straight line.
+
+        detour_mode="od": evaluates origins_file x destinations_file
+        pairs within settings.detour_pair_radius (straight-line).
+        detour_mode="audit" (default): network-permeability audit over
+        all network nodes (plus segment midpoints by default),
+        optionally clipped to settings.detour_study_area_file; the
+        origins/destinations files are ignored.
+
+        A pair is flagged when network distance exceeds
+        detour_circuity_threshold x straight-line distance; searches
+        stop at detour_network_cutoff x straight-line (beyond that the
+        pair is reported unreachable). Network distances use GEOMETRIC
+        length regardless of network_weight_column.
+
+        Output: detours.* — one straight LineString per (flagged) pair
+        with o_id, d_id, euclid_d, network_d, circuity, flagged,
+        unreachable (+ o_weight / d_weight / criticality in O-D mode).
+        """
+        self.settings.Validation()
+
+        od_mode = str(self.settings.detour_mode).strip().lower() == "od"
+        if od_mode:
+            for f in ("origins_file", "destinations_file"):
+                if not (getattr(self.settings, f) or '').strip():
+                    raise ValueError(
+                        f"detour_mode='od' requires {f} to be set "
+                        f"(use detour_mode='audit' for the no-input "
+                        f"network audit).")
+
+        self.topology.AddNetwork(self.settings)
+        if od_mode:
+            self.topology.AddOrigins(self.settings)
+            self.topology.AddDestinations(self.settings)
+
+        from .Tools.Detours import Detours
+        self.detours = Detours(self.topology)
+        self.detours.Compute(self.settings)
+
+        if self.settings.output_folder is None:
+            self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
+
+        file_name = self.settings.output_file_name
+        if not file_name or file_name == "Results":
+            file_name = "detours"
+        self.detours.Export(self.settings, folder_prefix="detours_",
+                            file_name=file_name)
+
     def RunFacilityAllocation(self) -> None:
         """Optimal facility siting among candidate locations.
 
