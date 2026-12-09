@@ -1087,6 +1087,81 @@ obstacles) apply exactly as in the other engines;
    fallback in the summary output.
 
 
+Detours (RunDetours)
+--------------------
+
+.. py:data:: detour_mode
+
+   :Type: ``one of "audit" | "od"``
+   :Default: ``"audit"``
+
+   ``"audit"`` pairs every network node (plus segment midpoints) with
+   every other within the radius — a wholesale permeability audit with
+   no input files. ``"od"`` evaluates origins_file × destinations_file
+   pairs instead.
+
+.. py:data:: detour_pair_radius
+
+   :Type: ``float``
+   :Default: ``150``
+
+   Maximum straight-line separation (network CRS units) for a pair to
+   be considered at all.
+
+.. py:data:: detour_circuity_threshold
+
+   :Type: ``float``
+   :Default: ``3.0``
+
+   A pair is flagged when network distance exceeds this multiple of the
+   straight-line distance.
+
+.. py:data:: detour_network_cutoff
+
+   :Type: ``float``
+   :Default: ``25``
+
+   Network searches stop at this multiple of a pair's straight-line
+   distance; pairs not reached by then are reported ``unreachable``.
+
+.. py:data:: detour_include_midpoints
+
+   :Type: ``bool``
+   :Default: ``True``
+
+   Audit mode: include the midpoint of every segment as a candidate
+   point, so mid-block connection gaps on long blocks are detected.
+
+.. py:data:: detour_output_all_pairs
+
+   :Type: ``bool``
+   :Default: ``False``
+
+   True writes every candidate pair with its circuity (useful for
+   mapping the full circuity distribution); False writes flagged pairs
+   only.
+
+.. py:data:: flow_detour_scan
+
+   :Type: ``bool``
+   :Default: ``False``
+
+   During a k_alternatives ``RunFlow()``, scan every enumerated route
+   for within-route detours (along-route separation >
+   ``detour_circuity_threshold`` × straight-line, within
+   ``detour_pair_radius``) and write the deduped, flow-weighted pair
+   lines to ``<name>_detour_scan.*`` in the flow output folder. See
+   :doc:`run_detours`.
+
+.. py:data:: detour_study_area_file
+
+   :Type: ``str | None``
+   :Default: ``None``
+
+   Optional polygon file; audit-mode candidate points are clipped to
+   it.
+
+
 Batch composite output
 ----------------------
 

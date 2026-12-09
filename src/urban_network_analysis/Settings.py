@@ -365,6 +365,33 @@ class Settings:
     fa_existing_facilities_column: str | None = None      # truthy column on candidates layer; None/blank = no existing facilities
     fa_solver: Literal["greedy", "exact"] = "greedy"
 
+    ##——— DETOURS (Tool: Detours, via RunDetours) ———
+    # Finds point pairs whose shortest network route is much longer than
+    # the straight line between them, and outputs a straight LineString
+    # per flagged pair (candidate crosswalks / through-block links).
+    # detour_mode="od" evaluates origins_file x destinations_file
+    # pairs; detour_mode="audit" (default) ignores those files and runs
+    # a wholesale network-permeability audit: every network node (plus
+    # segment midpoints) is paired with every other within
+    # detour_pair_radius. All distances are in the network's native
+    # units ("d" columns = distance).
+    detour_mode: Literal["audit", "od"] = "audit"
+    detour_pair_radius: float = 150.0         # max straight-line separation for candidate pairs
+    detour_circuity_threshold: float = 3.0    # flag when network_d / euclid_d exceeds this (X)
+    detour_network_cutoff: float = 25.0       # stop network searches beyond cutoff x euclid_d (pair reported unreachable)
+    detour_include_midpoints: bool = True     # audit mode: include segment midpoints as candidate points
+    detour_output_all_pairs: bool = False     # True = write every candidate pair with its circuity; False = flagged pairs only
+    detour_study_area_file: str | None = None # optional polygon file; audit candidate points are clipped to it
+    # Route-chain detour scan (k_alternatives flow runs only): after the
+    # flow run, every enumerated route is scanned for point pairs (its
+    # own nodes and segment midpoints) whose ALONG-ROUTE separation
+    # exceeds detour_circuity_threshold x their straight-line distance
+    # within detour_pair_radius. Each unique pair is written ONCE with
+    # n_routes / n_od_pairs / total_flow aggregated across all routes
+    # exhibiting it, so detour locations rank by how much predicted
+    # demand suffers them (total_flow is the headline column).
+    flow_detour_scan: bool = False
+
     ##——— BATCH COMPOSITE OUTPUT (Tool: BatchCompositor) ———
     # When RunBatch runs several rows against a shared origins layer, these
     # settings ask UNA to also assemble a single joint output file with one
@@ -688,6 +715,22 @@ class Settings:
                 f"(0 = evaluate the existing facilities only); "
                 f"got {self.fa_new_facilities}."
             )
+
+        # Detours tool.
+        if float(self.detour_pair_radius) <= 0.0:
+            errors.append(
+                f"detour_pair_radius must be > 0, got {self.detour_pair_radius}")
+        if float(self.detour_circuity_threshold) <= 1.0:
+            errors.append(
+                f"detour_circuity_threshold must be > 1 (network routes are "
+                f"never shorter than straight lines), got "
+                f"{self.detour_circuity_threshold}")
+        if float(self.detour_network_cutoff) <= float(self.detour_circuity_threshold):
+            errors.append(
+                f"detour_network_cutoff ({self.detour_network_cutoff}) must "
+                f"exceed detour_circuity_threshold "
+                f"({self.detour_circuity_threshold}) — the search must reach "
+                f"at least as far as the flagging threshold.")
 
         k_new = int(self.flow_k_nearest_destinations)
         k_old = int(self.flow_max_destinations_per_origin)
