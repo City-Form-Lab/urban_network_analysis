@@ -57,10 +57,13 @@ if MODE == "od":
 
 if MODE == "scan":
     # Mode (b): detours on PREDICTED ROUTES, weighted by flow.
-    una.settings.origins_file          = "Cambridge_building_centroids_pop2020.geojson"
-    una.settings.origin_weight_column  = "pop2020"
+    # Tutorial-3 setup: single MIT origin -> two Harvard destinations
+    # (k_alternatives enumerates discrete routes; keep origin counts
+    # modest with this engine).
+    una.settings.origins_file          = "MIT_SAP_flow_origin.geojson"
+    una.settings.origin_weight_column  = "Weight"
     una.settings.destinations_file     = "HarvardHC_and_GSD.geojson"
-    una.settings.search_radius         = 2000
+    una.settings.search_radius         = 4000
     una.settings.flow_engine           = "k_alternatives"   # scan needs discrete routes
     una.settings.flow_n_alternatives   = 10
     una.settings.flow_detour_ratio     = 1.15
