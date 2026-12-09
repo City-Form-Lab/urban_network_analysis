@@ -3,7 +3,7 @@ Changelog
 
 This page will track changes in future UNA releases.
 
-.. rubric:: Unreleased (feature branch: detours-tool)
+.. rubric:: v2.9.0
 
 - **Detours tool.** New ``RunDetours()`` finds point pairs whose
   shortest network route far exceeds the straight line between them
