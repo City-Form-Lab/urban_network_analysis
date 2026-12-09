@@ -25,7 +25,7 @@ route within detour_network_cutoff x straight-line at all.
 
 from urban_network_analysis import UNA
 
-MODE = "audit"          # "audit", "od", or "scan"
+MODE = "scan"          # "audit", "od", or "scan"
 #   "scan" runs mode (b): a k_alternatives FLOW run (Cambridge
 #   building centroids -> Harvard destinations) with
 #   flow_detour_scan = True — every predicted route is scanned for
@@ -41,7 +41,8 @@ una.settings.data_folder  = r"/Users/andressevtsuk/City Form Lab Dropbox/Andres 
 una.settings.network_file = "20260703_PercLenNetwork_InnerCore.geojson"
 
 # --- Detours parameters -------------------------------------------
-una.settings.detour_mode               = MODE
+if MODE in ("audit", "od"):
+    una.settings.detour_mode           = MODE   # ("scan" is a flow-run flag, not a Detours-tool mode)
 una.settings.detour_pair_radius        = 150    # straight-line pairing radius (m)
 una.settings.detour_circuity_threshold = 3      # flag network/straight > 3
 una.settings.detour_network_cutoff     = 25     # beyond 25x straight-line -> unreachable
