@@ -108,12 +108,16 @@ demand *actually suffers*: during a ``RunFlow()`` with
 
    una.settings.flow_detour_scan = True
 
-scans every enumerated route for point pairs — the route's own nodes
-and traversed-segment midpoints — whose ALONG-ROUTE separation
-exceeds ``detour_circuity_threshold`` × their straight-line distance,
-within ``detour_pair_radius``. Because both points lie on one walked
-route, no additional routing is needed; the scan is pure geometry
-post-processing of routes the engine already generated.
+scans every enumerated route (all K ranks) for point pairs — the
+route's own nodes and traversed-segment midpoints — whose ALONG-ROUTE
+separation exceeds ``detour_circuity_threshold`` × their straight-line
+distance, within ``detour_pair_radius``. Each candidate pair is then
+VERIFIED against the network's true shortest distance between the two
+points, and kept only if that too exceeds the threshold — alternative
+routes wander by construction, so without verification their subpaths
+would flag pairs that have perfectly direct connections. Confirmed
+rows therefore mark places where the NETWORK imposes the detour, and
+the ``network_d`` column carries the verified shortest distance.
 
 Each unique point pair is written ONCE, however many routes exhibit
 it, to ``<name>_detour_scan.*`` in the flow output folder, with:
@@ -134,8 +138,9 @@ it, to ``<name>_detour_scan.*`` in the flow output folder, with:
    * - ``max_circuity`` / ``mean_circuity``
      - Worst-case and flow-weighted mean along-route/straight-line
        ratio across the routes exhibiting the pair.
-   * - ``euclid_d``
-     - Straight-line distance (the drawn line's length).
+   * - ``euclid_d`` / ``network_d``
+     - Straight-line distance (the drawn line's length) and the
+       verified shortest network distance between the two points.
 
 In QGIS, style line width by ``total_flow`` and color by
 ``max_circuity`` — intervention priorities read directly off the map.

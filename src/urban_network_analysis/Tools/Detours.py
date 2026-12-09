@@ -355,10 +355,14 @@ class Detours:
             (route_id, o_uid, d_arr_idx, rank, cost, flow, packed_edges)
         where packed = (edge_id << 1) | dir, dir 0 = start->end.
 
-        Only rank-1 (shortest) routes are scanned: subpaths of
-        shortest paths are shortest paths, so along-route separation
-        equals network distance between the two points. For each such
-        route, sample points are its node chain plus the
+        ALL enumerated routes (every rank) are scanned for candidate
+        pairs by along-route separation; every candidate is then
+        VERIFIED against the network's true shortest distance between
+        the two points, and kept only if that too exceeds the
+        threshold. (Alternative routes wander by construction, so the
+        along-route test alone would flag pairs that have perfectly
+        direct connections.) For each route, sample points are its
+        node chain plus the
         midpoint of every traversed edge; every point pair within
         detour_pair_radius whose along-route separation exceeds
         detour_circuity_threshold x straight-line is flagged. Pairs are
@@ -377,17 +381,9 @@ class Detours:
         mid_xy_cache: dict = {}
 
         agg: dict = {}
-        n_used = 0
+        n_broken = 0
+        anchors: dict = {}   # point id -> ((node, off), (node, off))
         for (route_id, o_uid, d_arr_idx, rank, cost, flow, packed) in route_records:
-            # Rank-1 routes ONLY: a subpath of a shortest path is itself
-            # the shortest path between its endpoints, so along-route
-            # separation equals NETWORK distance and a flag means a true
-            # network detour. Alternative routes (rank > 1) wander by
-            # construction — their subpaths exceed the threshold even
-            # where a direct connection exists, producing false flags.
-            if int(rank) != 1:
-                continue
-            n_used += 1
             flow = float(flow)
             # decode node chain + midpoints with cumulative geometric dist
             # packed[0] is the ORIGIN HOP (virtual origin -> entry
@@ -403,14 +399,46 @@ class Detours:
             p0 = int(packed[0])
             e0, dr0 = p0 >> 1, p0 & 1
             entry = int(starts[e0] if dr0 == 0 else ends[e0])
+            # if the next edge doesn't touch the hop's claimed entry
+            # node, the other end of the snap edge is the real entry
+            if len(packed) >= 3:
+                e1 = int(packed[1]) >> 1
+                if entry not in (int(starts[e1]), int(ends[e1])):
+                    alt = int(ends[e0] if dr0 == 0 else starts[e0])
+                    if alt in (int(starts[e1]), int(ends[e1])):
+                        entry = alt
+            prev_node = entry
+            anchors[f"n{entry}"] = ((entry, 0.0), (entry, 0.0))
             ids = [f"n{entry}"]
             xs = [node_xy[entry, 0]]; ys = [node_xy[entry, 1]]
             cum = [0.0]
             c = 0.0
-            for pknum in packed[1:-1]:
+            broken = False
+            mids = packed[1:-1]
+            k = 0
+            while k < len(mids):
+                pknum = mids[k]
                 e = int(pknum) >> 1
-                fwd = (int(pknum) & 1) == 0
-                b = int(ends[e] if fwd else starts[e])
+                # Consecutive same-edge entries are one pass THROUGH a
+                # destination's virtual connector on that edge (in via
+                # one half, out via the other): consume both as a
+                # single full traversal.
+                if k + 1 < len(mids) and (int(mids[k + 1]) >> 1) == e:
+                    k += 1
+                k += 1
+                # Direction by CHAIN CONTINUITY, not the packed dir bit:
+                # the bit encodes AB/BA flow attribution and is not a
+                # reliable traversal direction (the engine's own node
+                # accumulator infers direction the same way).
+                a_, b_ = int(starts[e]), int(ends[e])
+                prev = prev_node
+                if a_ == prev:
+                    b = b_
+                elif b_ == prev:
+                    b = a_
+                else:
+                    broken = True
+                    break
                 L = float(lengths[e])
                 m = mid_xy_cache.get(e)
                 if m is None:
@@ -418,11 +446,18 @@ class Detours:
                         net.geometry.values[e], 0.5, normalized=True)
                     m = (float(pt.x), float(pt.y))
                     mid_xy_cache[e] = m
+                anchors[f"m{e}"] = ((int(starts[e]), L / 2.0),
+                                     (int(ends[e]), L / 2.0))
                 ids.append(f"m{e}"); xs.append(m[0]); ys.append(m[1])
                 cum.append(c + L / 2.0)
                 c += L
+                anchors[f"n{b}"] = ((b, 0.0), (b, 0.0))
                 ids.append(f"n{b}"); xs.append(node_xy[b, 0])
                 ys.append(node_xy[b, 1]); cum.append(c)
+                prev_node = b
+            if broken:
+                n_broken += 1
+                continue
             if len(ids) < 3:
                 continue
             xy = np.column_stack([xs, ys])
@@ -455,11 +490,59 @@ class Detours:
                 a["wsum_circ"] += circ * w
                 a["wsum"] += w
 
+        # ── Verification: a candidate found along SOME route is only a
+        # real detour if the NETWORK's shortest path between the two
+        # points also exceeds X x straight-line. Alternative routes
+        # wander by construction, so their subpaths flag pairs that
+        # have perfectly direct connections; this pass removes those.
+        if agg:
+            CUT = float(settings.detour_network_cutoff)
+            mask_e = net.mask if net.mask is not None else                 np.ones(len(lengths), bool)
+            graph = self._min_duplicate_csr(
+                starts[mask_e], ends[mask_e], lengths[mask_e],
+                node_xy.shape[0])
+            src_nodes = sorted({a[0][0] for k in agg for a in (anchors[k[0]],)}
+                               | {anchors[k[0]][1][0] for k in agg})
+            max_eu = max(a["euclid"] for a in agg.values())
+            max_off = max(float(lengths[mask_e].max()) / 2.0, 0.0)
+            limit = CUT * max_eu + 2.0 * max_off + 1e-6
+            D = _scipy_dijkstra(graph, directed=False,
+                                indices=np.asarray(src_nodes, np.int64),
+                                limit=limit)
+            row_of = {int(n): i for i, n in enumerate(src_nodes)}
+            dropped = 0
+            for key in list(agg):
+                (a1, o1), (a2, o2) = anchors[key[0]]
+                (b1, p1), (b2, p2) = anchors[key[1]]
+                best = np.inf
+                for an, off in ((a1, o1), (a2, o2)):
+                    r = row_of.get(int(an))
+                    if r is None:
+                        continue
+                    for bn, boff in ((b1, p1), (b2, p2)):
+                        d = D[r, int(bn)]
+                        if np.isfinite(d) and off + d + boff < best:
+                            best = off + d + boff
+                # same-edge direct term for two midpoints of one edge is
+                # impossible here (key ids differ); node-on-same-edge
+                # cases are covered through the graph itself.
+                a = agg[key]
+                if best <= X * a["euclid"]:
+                    dropped += 1
+                    del agg[key]
+                else:
+                    a["network_d"] = best if np.isfinite(best) else np.nan
+            self.logger.log("Detours",
+                            f"Verification: {dropped:,} candidate pair(s) "
+                            f"dropped (a direct network connection "
+                            f"exists); {len(agg):,} confirmed.", v=1)
+
         rows = sorted(agg.items(), key=lambda kv: -kv[1]["total_flow"])
         data = {
             "o_id": [k[0] for k, _ in rows],
             "d_id": [k[1] for k, _ in rows],
             "euclid_d": [a["euclid"] for _, a in rows],
+            "network_d": [a.get("network_d", np.nan) for _, a in rows],
             "max_circuity": [a["max_circ"] for _, a in rows],
             "mean_circuity": [a["wsum_circ"] / a["wsum"] for _, a in rows],
             "n_routes": [a["n_routes"] for _, a in rows],
@@ -468,10 +551,13 @@ class Detours:
         }
         geom = [shapely.LineString([a["xy_a"], a["xy_b"]]) for _, a in rows]
         self.logger.log("Detours",
-                        f"Route scan: {len(rows):,} unique detour pairs "
-                        f"across {n_used:,} shortest (rank-1) routes "
-                        f"({len(route_records):,} recorded incl. "
-                        f"alternatives; R={R:g}, X={X:g}).", v=1)
+                        f"Route scan: {len(rows):,} verified detour pairs "
+                        f"across {len(route_records):,} routes "
+                        f"(all ranks scanned, network-verified; "
+                        f"R={R:g}, X={X:g}"
+                        + (f"; {n_broken} undecodable route(s) skipped"
+                           if n_broken else "")
+                        + ").", v=1)
         return gpd.GeoDataFrame(data, geometry=geom, crs=self._crs)
 
     def Export(self, settings: Settings, folder_prefix: str = "detours_",
