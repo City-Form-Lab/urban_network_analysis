@@ -355,7 +355,10 @@ class Detours:
             (route_id, o_uid, d_arr_idx, rank, cost, flow, packed_edges)
         where packed = (edge_id << 1) | dir, dir 0 = start->end.
 
-        For each route, sample points are its node chain plus the
+        Only rank-1 (shortest) routes are scanned: subpaths of
+        shortest paths are shortest paths, so along-route separation
+        equals network distance between the two points. For each such
+        route, sample points are its node chain plus the
         midpoint of every traversed edge; every point pair within
         detour_pair_radius whose along-route separation exceeds
         detour_circuity_threshold x straight-line is flagged. Pairs are
@@ -374,7 +377,17 @@ class Detours:
         mid_xy_cache: dict = {}
 
         agg: dict = {}
+        n_used = 0
         for (route_id, o_uid, d_arr_idx, rank, cost, flow, packed) in route_records:
+            # Rank-1 routes ONLY: a subpath of a shortest path is itself
+            # the shortest path between its endpoints, so along-route
+            # separation equals NETWORK distance and a flag means a true
+            # network detour. Alternative routes (rank > 1) wander by
+            # construction — their subpaths exceed the threshold even
+            # where a direct connection exists, producing false flags.
+            if int(rank) != 1:
+                continue
+            n_used += 1
             flow = float(flow)
             # decode node chain + midpoints with cumulative geometric dist
             # packed[0] is the ORIGIN HOP (virtual origin -> entry
@@ -456,8 +469,9 @@ class Detours:
         geom = [shapely.LineString([a["xy_a"], a["xy_b"]]) for _, a in rows]
         self.logger.log("Detours",
                         f"Route scan: {len(rows):,} unique detour pairs "
-                        f"across {len(route_records):,} routes "
-                        f"(R={R:g}, X={X:g}).", v=1)
+                        f"across {n_used:,} shortest (rank-1) routes "
+                        f"({len(route_records):,} recorded incl. "
+                        f"alternatives; R={R:g}, X={X:g}).", v=1)
         return gpd.GeoDataFrame(data, geometry=geom, crs=self._crs)
 
     def Export(self, settings: Settings, folder_prefix: str = "detours_",
