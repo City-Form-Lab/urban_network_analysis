@@ -1141,6 +1141,18 @@ Detours (RunDetours)
    mapping the full circuity distribution); False writes flagged pairs
    only.
 
+.. py:data:: flow_detour_scan
+
+   :Type: ``bool``
+   :Default: ``False``
+
+   During a k_alternatives ``RunFlow()``, scan every enumerated route
+   for within-route detours (along-route separation >
+   ``detour_circuity_threshold`` × straight-line, within
+   ``detour_pair_radius``) and write the deduped, flow-weighted pair
+   lines to ``<name>_detour_scan.*`` in the flow output folder. See
+   :doc:`run_detours`.
+
 .. py:data:: detour_study_area_file
 
    :Type: ``str | None``

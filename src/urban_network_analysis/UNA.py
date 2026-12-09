@@ -518,6 +518,25 @@ class UNA:
             file_name     = self.settings.output_file_name,
         )
 
+        # Route-chain detour scan (k_alternatives only).
+        if self.settings.flow_detour_scan:
+            if self.settings.flow_engine != "k_alternatives":
+                self.topology.logger.log(
+                    "Detours",
+                    "WARNING: flow_detour_scan requires "
+                    "flow_engine='k_alternatives' (the aggregate engine "
+                    "enumerates no discrete routes) — scan skipped.", v=1)
+            else:
+                from .Tools.Detours import Detours
+                from .Engines.Base import write_gdf_outputs
+                self.detour_scan = Detours(self.topology).ScanRoutes(
+                    self.settings, self.flow._route_records)
+                write_gdf_outputs(
+                    self.detour_scan, self.settings,
+                    self.flow.last_output_folder,
+                    (self.settings.output_file_name or "flow") + "_detour_scan",
+                    self.topology.logger, "Detours", desc="route-detour-scan")
+
     def RunDetours(self) -> None:
         """Find point pairs whose network route far exceeds the straight line.
 

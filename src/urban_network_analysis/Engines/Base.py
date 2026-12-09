@@ -290,6 +290,7 @@ class Base:
         if self.edge_flow is None:
             raise ValueError("No results — call Centrality() first.")
         output_folder = resolve_output_folder(settings, folder_prefix)
+        self.last_output_folder = output_folder
 
         prefix   = settings.result_prefix
         col_name = prefix + "flow"
@@ -481,15 +482,16 @@ class Base:
         dest_uids = np.asarray(self.topology.destinations.uid)
 
         route_ids, o_uids, d_uids = [], [], []
-        ranks, costs, n_edges_col, edge_id_strs, geoms = [], [], [], [], []
+        ranks, costs, flows, n_edges_col, edge_id_strs, geoms = [], [], [], [], [], []
 
-        for (route_id, o_uid, d_arr_idx, rank, cost, packed) in self._route_records:
+        for (route_id, o_uid, d_arr_idx, rank, cost, flow, packed) in self._route_records:
             eids = [int(p) >> 1 for p in packed]
             route_ids.append(route_id)
             o_uids.append(o_uid)
             d_uids.append(dest_uids[d_arr_idx])
             ranks.append(int(rank))
             costs.append(float(cost))
+            flows.append(float(flow))
             n_edges_col.append(len(eids))
             edge_id_strs.append(" ".join(str(e) for e in eids))
             merged = linemerge([geoms_src[e] for e in eids])
@@ -502,6 +504,7 @@ class Base:
                 "dest_uid":   d_uids,
                 "alt_rank":   ranks,
                 "route_cost": costs,
+                "route_flow": flows,
                 "n_edges":    n_edges_col,
                 "edge_ids":   edge_id_strs,
             },

@@ -1111,6 +1111,7 @@ class Flow(Base):
             return_directional         = bool(s.flow_return_directional),
             debug_print_paths          = bool(s.flow_debug_print_paths),
             output_routes              = bool(s.flow_output_routes),
+            record_routes              = bool(s.flow_output_routes) or bool(s.flow_detour_scan),
         )
 
     # ──────────────────────────────────────────────────────────────────
@@ -1614,33 +1615,6 @@ class Flow(Base):
                     (origin_uid, dest_array_idx, float(o_weight))
                 )
 
-        # ----- record route alternatives for export (v2.5.2) ----------
-        # Captures every emitted path (packed edge list, cost, rank) so
-        # ExportFlowResult can write full route geometries.  The route id
-        # is the origin's assigned id (flow_route_id_column /
-        # origin_destination_id_column) when pairing is active, else the
-        # origin uid.  Buffers are reused per-origin, hence the .copy().
-        if ns["output_routes"]:
-            origins_obj = self.topology.origins
-            o_uid = origins_obj.uid[o_pos]
-            route_id_val = (origins_obj.assigned_dest_id[o_pos]
-                            if ns["assigned_routing"] else o_uid)
-            recs = []
-            rank_count: dict = {}
-            for j in range(int(n_paths)):
-                s_off  = int(out_path_offsets[j])
-                e_off  = int(out_path_offsets[j + 1])
-                packed = out_path_edges[s_off:e_off].copy()
-                d_arr_idx = int(d_node_ids[int(out_path_dest_idx[j])]) - n_net
-                r = rank_count.get(d_arr_idx, 0) + 1
-                rank_count[d_arr_idx] = r
-                recs.append((
-                    route_id_val, o_uid, d_arr_idx, r,
-                    float(out_path_weights[j]), packed,
-                ))
-            with self._route_records_lock:
-                self._route_records.extend(recs)
-
         # ----- per-path factor (penalty + decay + trip-prob + o_w) ----
         # Penalty operates on EXCESS length over shortest (OD-independent).
         _path_shortest = d_shortest_arr[out_path_dest_idx[:n_paths]]
@@ -1756,6 +1730,34 @@ class Flow(Base):
             per_path_factor *= o_weight
         if origin_factor != 1.0:
             per_path_factor *= origin_factor
+
+        # ----- record route alternatives (export + detour scan) --------
+        # Captures every emitted path (packed edge list, cost, rank,
+        # ASSIGNED FLOW) after per_path_factor is known.  The route id
+        # is the origin's assigned id (flow_route_id_column /
+        # origin_destination_id_column) when pairing is active, else the
+        # origin uid.  Buffers are reused per-origin, hence the .copy().
+        if ns["record_routes"]:
+            origins_obj = self.topology.origins
+            o_uid = origins_obj.uid[o_pos]
+            route_id_val = (origins_obj.assigned_dest_id[o_pos]
+                            if ns["assigned_routing"] else o_uid)
+            recs = []
+            rank_count: dict = {}
+            for j in range(int(n_paths)):
+                s_off  = int(out_path_offsets[j])
+                e_off  = int(out_path_offsets[j + 1])
+                packed = out_path_edges[s_off:e_off].copy()
+                d_arr_idx = int(d_node_ids[int(out_path_dest_idx[j])]) - n_net
+                r = rank_count.get(d_arr_idx, 0) + 1
+                rank_count[d_arr_idx] = r
+                recs.append((
+                    route_id_val, o_uid, d_arr_idx, r,
+                    float(out_path_weights[j]),
+                    float(per_path_factor[j]), packed,
+                ))
+            with self._route_records_lock:
+                self._route_records.extend(recs)
 
         # ----- Numba accumulator (replaces Python loop) ---------------
         compute_nodes = bool(ns.get("compute_node_flow", False)) and (

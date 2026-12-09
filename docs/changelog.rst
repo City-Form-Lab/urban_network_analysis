@@ -17,6 +17,14 @@ This page will track changes in future UNA releases.
   ``detour_network_cutoff`` × straight-line are reported as such.
   Network distances use geometric length regardless of
   ``network_weight_column``. See :doc:`user_guide/run_detours`.
+- **Route-chain detour scan.** ``flow_detour_scan = True`` on a
+  k_alternatives flow run scans every enumerated route for
+  within-route detours and writes one line per unique point pair
+  with ``n_routes`` / ``n_od_pairs`` / ``total_flow`` /
+  ``max_circuity`` / ``mean_circuity`` aggregated across all routes
+  exhibiting it — ranking detour locations by how much predicted
+  demand suffers them. The routes export gains a ``route_flow``
+  column (each route's assigned flow volume).
 
 .. rubric:: v2.8.1
 

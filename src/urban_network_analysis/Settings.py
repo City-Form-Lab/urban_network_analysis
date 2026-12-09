@@ -382,6 +382,15 @@ class Settings:
     detour_include_midpoints: bool = True     # audit mode: include segment midpoints as candidate points
     detour_output_all_pairs: bool = False     # True = write every candidate pair with its circuity; False = flagged pairs only
     detour_study_area_file: str | None = None # optional polygon file; audit candidate points are clipped to it
+    # Route-chain detour scan (k_alternatives flow runs only): after the
+    # flow run, every enumerated route is scanned for point pairs (its
+    # own nodes and segment midpoints) whose ALONG-ROUTE separation
+    # exceeds detour_circuity_threshold x their straight-line distance
+    # within detour_pair_radius. Each unique pair is written ONCE with
+    # n_routes / n_od_pairs / total_flow aggregated across all routes
+    # exhibiting it, so detour locations rank by how much predicted
+    # demand suffers them (total_flow is the headline column).
+    flow_detour_scan: bool = False
 
     ##——— BATCH COMPOSITE OUTPUT (Tool: BatchCompositor) ———
     # When RunBatch runs several rows against a shared origins layer, these

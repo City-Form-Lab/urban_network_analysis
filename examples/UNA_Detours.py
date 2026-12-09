@@ -26,6 +26,10 @@ route within detour_network_cutoff x straight-line at all.
 from urban_network_analysis import UNA
 
 MODE = "audit"          # "audit" or "od"
+# (A third variant lives inside RunFlow: set
+#  una.settings.flow_detour_scan = True on a k_alternatives flow run
+#  to scan the PREDICTED ROUTES for detours, ranked by total_flow —
+#  see docs/user_guide/run_detours.rst.)
 
 una = UNA()
 

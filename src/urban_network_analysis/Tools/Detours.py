@@ -344,6 +344,122 @@ class Detours:
             data["criticality"] = ow * dw
         self.result = gpd.GeoDataFrame(data, geometry=geom, crs=self._crs)
 
+    # ──────────────────────────────────────────────────────────────
+    # Mode (b): route-chain detour scan over k_alternatives routes.
+    # ──────────────────────────────────────────────────────────────
+
+    def ScanRoutes(self, settings: Settings, route_records) -> gpd.GeoDataFrame:
+        """Scan enumerated routes for within-route detours.
+
+        route_records: Flow._route_records tuples
+            (route_id, o_uid, d_arr_idx, rank, cost, flow, packed_edges)
+        where packed = (edge_id << 1) | dir, dir 0 = start->end.
+
+        For each route, sample points are its node chain plus the
+        midpoint of every traversed edge; every point pair within
+        detour_pair_radius whose along-route separation exceeds
+        detour_circuity_threshold x straight-line is flagged. Pairs are
+        deduped across routes on their point identities; each output
+        line carries n_routes, n_od_pairs, total_flow, max_circuity
+        and the flow-weighted mean_circuity.
+        """
+        net = self.topology.network
+        self._crs = getattr(net.geometry, "crs", None)
+        R = float(settings.detour_pair_radius)
+        X = float(settings.detour_circuity_threshold)
+        node_xy = np.asarray(net.node_points, dtype=np.float64)[:, :2]
+        lengths = np.asarray(net.lengths, np.float64)
+        starts = np.asarray(net.start_nodes, np.int64)
+        ends = np.asarray(net.end_nodes, np.int64)
+        mid_xy_cache: dict = {}
+
+        agg: dict = {}
+        for (route_id, o_uid, d_arr_idx, rank, cost, flow, packed) in route_records:
+            flow = float(flow)
+            # decode node chain + midpoints with cumulative geometric dist
+            # packed[0] is the ORIGIN HOP (virtual origin -> entry
+            # node; its dir bit encodes the entry node: 0 = edge start,
+            # 1 = edge end) and packed[-1] is the DESTINATION HOP
+            # (walker stops mid-edge). The partial hop legs shift every
+            # cumulative distance by a constant, which cancels out of
+            # along-route DIFFERENCES, so the chain starts at the entry
+            # node (cum 0) and the destination hop is skipped; hop-edge
+            # midpoints are not sampled (the walker may not pass them).
+            if len(packed) < 3:
+                continue
+            p0 = int(packed[0])
+            e0, dr0 = p0 >> 1, p0 & 1
+            entry = int(starts[e0] if dr0 == 0 else ends[e0])
+            ids = [f"n{entry}"]
+            xs = [node_xy[entry, 0]]; ys = [node_xy[entry, 1]]
+            cum = [0.0]
+            c = 0.0
+            for pknum in packed[1:-1]:
+                e = int(pknum) >> 1
+                fwd = (int(pknum) & 1) == 0
+                b = int(ends[e] if fwd else starts[e])
+                L = float(lengths[e])
+                m = mid_xy_cache.get(e)
+                if m is None:
+                    pt = shapely.line_interpolate_point(
+                        net.geometry.values[e], 0.5, normalized=True)
+                    m = (float(pt.x), float(pt.y))
+                    mid_xy_cache[e] = m
+                ids.append(f"m{e}"); xs.append(m[0]); ys.append(m[1])
+                cum.append(c + L / 2.0)
+                c += L
+                ids.append(f"n{b}"); xs.append(node_xy[b, 0])
+                ys.append(node_xy[b, 1]); cum.append(c)
+            if len(ids) < 3:
+                continue
+            xy = np.column_stack([xs, ys])
+            cum = np.asarray(cum)
+            tree = cKDTree(xy)
+            seen = set()
+            for i, j in tree.query_pairs(r=R):
+                along = abs(cum[i] - cum[j])
+                dx = xy[i, 0] - xy[j, 0]; dy = xy[i, 1] - xy[j, 1]
+                euclid = (dx * dx + dy * dy) ** 0.5
+                if euclid <= 1e-9 or along <= X * euclid:
+                    continue
+                key = (ids[i], ids[j]) if ids[i] < ids[j] else (ids[j], ids[i])
+                if key in seen:
+                    continue  # once per route
+                seen.add(key)
+                circ = along / euclid
+                a = agg.get(key)
+                if a is None:
+                    agg[key] = a = dict(
+                        xy_a=tuple(xy[i]), xy_b=tuple(xy[j]), euclid=euclid,
+                        n_routes=0, total_flow=0.0, od=set(),
+                        max_circ=0.0, wsum_circ=0.0, wsum=0.0)
+                a["n_routes"] += 1
+                a["total_flow"] += flow
+                a["od"].add((o_uid, int(d_arr_idx)))
+                if circ > a["max_circ"]:
+                    a["max_circ"] = circ
+                w = max(flow, 1e-12)
+                a["wsum_circ"] += circ * w
+                a["wsum"] += w
+
+        rows = sorted(agg.items(), key=lambda kv: -kv[1]["total_flow"])
+        data = {
+            "o_id": [k[0] for k, _ in rows],
+            "d_id": [k[1] for k, _ in rows],
+            "euclid_d": [a["euclid"] for _, a in rows],
+            "max_circuity": [a["max_circ"] for _, a in rows],
+            "mean_circuity": [a["wsum_circ"] / a["wsum"] for _, a in rows],
+            "n_routes": [a["n_routes"] for _, a in rows],
+            "n_od_pairs": [len(a["od"]) for _, a in rows],
+            "total_flow": [a["total_flow"] for _, a in rows],
+        }
+        geom = [shapely.LineString([a["xy_a"], a["xy_b"]]) for _, a in rows]
+        self.logger.log("Detours",
+                        f"Route scan: {len(rows):,} unique detour pairs "
+                        f"across {len(route_records):,} routes "
+                        f"(R={R:g}, X={X:g}).", v=1)
+        return gpd.GeoDataFrame(data, geometry=geom, crs=self._crs)
+
     def Export(self, settings: Settings, folder_prefix: str = "detours_",
                file_name: str = "detours") -> None:
         if self.result is None:

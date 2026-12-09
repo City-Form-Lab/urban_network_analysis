@@ -96,3 +96,56 @@ Notes
   ``threshold × radius`` decides flagging, and only flagged pairs get
   the deep search up to ``cutoff × euclid_d`` — so audit runs scale to
   city networks comfortably.
+
+
+Route-chain detour scan (flow runs)
+-----------------------------------
+
+The audit and O-D modes above measure *potential* detours between
+static points. The route-chain scan measures detours that predicted
+demand *actually suffers*: during a ``RunFlow()`` with
+``flow_engine = "k_alternatives"``, setting::
+
+   una.settings.flow_detour_scan = True
+
+scans every enumerated route for point pairs — the route's own nodes
+and traversed-segment midpoints — whose ALONG-ROUTE separation
+exceeds ``detour_circuity_threshold`` × their straight-line distance,
+within ``detour_pair_radius``. Because both points lie on one walked
+route, no additional routing is needed; the scan is pure geometry
+post-processing of routes the engine already generated.
+
+Each unique point pair is written ONCE, however many routes exhibit
+it, to ``<name>_detour_scan.*`` in the flow output folder, with:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 78
+
+   * - Column
+     - Meaning
+   * - ``n_routes`` / ``n_od_pairs``
+     - How many distinct routes, and how many distinct O-D pairs,
+       exhibit the detour.
+   * - ``total_flow``
+     - Sum of the flow volumes assigned to those routes — the
+       **headline ranking column**: "this gap imposes a detour on
+       this many modeled trips." Rows are pre-sorted by it.
+   * - ``max_circuity`` / ``mean_circuity``
+     - Worst-case and flow-weighted mean along-route/straight-line
+       ratio across the routes exhibiting the pair.
+   * - ``euclid_d``
+     - Straight-line distance (the drawn line's length).
+
+In QGIS, style line width by ``total_flow`` and color by
+``max_circuity`` — intervention priorities read directly off the map.
+
+Notes: the scan requires the k_alternatives engine (the aggregate
+engine enumerates no discrete routes; the run logs a warning and
+skips). It records routes internally even when
+``flow_output_routes`` is off. A pair can be euclid-close for two
+reasons — a genuine barrier detour, or a hairpin the walker wants
+(a switchback, a waterfront loop) — so treat the output as a
+candidate list for review, not a verdict. The routes export
+(``flow_output_routes = True``) now also carries each route's
+assigned ``route_flow``.
