@@ -67,9 +67,9 @@ if MODE == "scan":
     una.settings.origins_file          = "MIT_SAP_flow_origin.geojson"
     una.settings.origin_weight_column  = "Weight"
     una.settings.destinations_file     = "MA_metro_stations.geojson"
-    una.settings.search_radius         = 4000
+    una.settings.search_radius         = 3000
     una.settings.detour_pair_radius        = 400   # across-the-river scale
-    una.settings.detour_circuity_threshold = 3
+    una.settings.detour_circuity_threshold = 2
     una.settings.flow_engine           = "k_alternatives"   # scan needs discrete routes
     una.settings.flow_n_alternatives   = 8
     una.settings.flow_detour_ratio     = 1.15

@@ -18,13 +18,20 @@ This page will track changes in future UNA releases.
   Network distances use geometric length regardless of
   ``network_weight_column``. See :doc:`user_guide/run_detours`.
 - **Route-chain detour scan.** ``flow_detour_scan = True`` on a
-  k_alternatives flow run scans every enumerated route for
-  within-route detours and writes one line per unique point pair
-  with ``n_routes`` / ``n_od_pairs`` / ``total_flow`` /
-  ``max_circuity`` / ``mean_circuity`` aggregated across all routes
-  exhibiting it — ranking detour locations by how much predicted
-  demand suffers them. The routes export gains a ``route_flow``
-  column (each route's assigned flow volume).
+  k_alternatives flow run scans every enumerated route (all ranks)
+  for point pairs far apart along the walk but close in space, then
+  VERIFIES each candidate against the network's true shortest
+  distance — a pair is reported only when the network itself offers
+  no connection better than the threshold. One line per unique pair
+  with ``euclid_d`` / ``network_d`` / ``max_circuity`` /
+  ``mean_circuity`` / ``n_routes`` / ``n_od_pairs`` /
+  ``total_flow`` (the headline ranking column: predicted trips
+  affected). The routes export gains a ``route_flow`` column (each
+  route's assigned flow volume).
+- **Network cost floor hardened.** The NaN/non-positive fallback for
+  custom ``network_weight_column`` values now floors at 0.01 network
+  units, so degenerate zero-length geometries can no longer
+  re-introduce zero traversal costs.
 
 .. rubric:: v2.8.1
 
