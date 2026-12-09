@@ -57,15 +57,20 @@ if MODE == "od":
 
 if MODE == "scan":
     # Mode (b): detours on PREDICTED ROUTES, weighted by flow.
-    # Tutorial-3 setup: single MIT origin -> two Harvard destinations
-    # (k_alternatives enumerates discrete routes; keep origin counts
-    # modest with this engine).
+    # MIT origin -> all metro stations within 4 km: several routes
+    # cross the Charles, so opposite riverbank points are straight-line
+    # close but a bridge-loop apart along the route — exactly what the
+    # scan flags. (Keep origin counts modest with k_alternatives.
+    # Straight corridors legitimately yield zero pairs: MIT->Harvard
+    # along Mass Ave finds nothing even at threshold 1.5.)
     una.settings.origins_file          = "MIT_SAP_flow_origin.geojson"
     una.settings.origin_weight_column  = "Weight"
-    una.settings.destinations_file     = "HarvardHC_and_GSD.geojson"
+    una.settings.destinations_file     = "MA_metro_stations.geojson"
     una.settings.search_radius         = 4000
+    una.settings.detour_pair_radius        = 400   # across-the-river scale
+    una.settings.detour_circuity_threshold = 3
     una.settings.flow_engine           = "k_alternatives"   # scan needs discrete routes
-    una.settings.flow_n_alternatives   = 10
+    una.settings.flow_n_alternatives   = 8
     una.settings.flow_detour_ratio     = 1.15
     una.settings.flow_decay            = True
     una.settings.flow_decay_method     = "closest"
@@ -73,8 +78,6 @@ if MODE == "scan":
     una.settings.gravity_beta          = 0.001
     una.settings.flow_origin_weights   = True
     una.settings.flow_detour_scan      = True   # <-- the feature under test
-    # scan geometry thresholds (shared with modes a/od):
-    #   detour_pair_radius / detour_circuity_threshold set above
 
 # --- Output --------------------------------------------------------
 una.settings.output_folder   = una.settings.data_folder + "/Results"
