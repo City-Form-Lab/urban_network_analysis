@@ -3,6 +3,30 @@ Changelog
 
 This page will track changes in future UNA releases.
 
+.. rubric:: Unreleased
+
+- **Access elasticity for trip generation.** New
+  ``flow_decay_method = "gravity_power"``: an origin's trips are its weight
+  times ``(gravity / flow_gravity_reference) ^ flow_access_elasticity``.
+  ``flow_gravity_reference`` is ``"auto"`` (weighted mean gravity of the
+  origins with access) or a number; ``flow_access_ratio_min`` and
+  ``flow_access_ratio_max`` optionally limit the ratio. Works in both flow
+  engines and can be set per row of a pairing table. Existing modes are
+  unchanged.
+- **Origin-edge tracking.** ``flow_track_origin_edges`` (``"all"``,
+  network column name(s), or a list of edge ids; ``aggregate_flow``
+  engine) records each origin's flow on the tracked edges and writes it
+  as ``<file_name>_origin_edge_flow`` (one row per origin and tracked
+  edge). Summed over origins the table equals the edge flow, so origins
+  can be regrouped or reweighted after one run without rerunning it.
+- **Network edge UID column in flow output.** The ``network_uid_column``
+  setting lets you carry a unique-identifier column from your input
+  network through to the flow output files. Set
+  ``una.settings.network_uid_column = "__GUID"`` (or whatever the column
+  is called) and the flow GeoJSON / feather / CSV will include that
+  column alongside ``edge_id`` and ``flow``, so results can be joined
+  back to the source network without relying on positional edge order.
+
 .. rubric:: v2.9.0
 
 - **Detours tool.** New ``RunDetours()`` finds point pairs whose

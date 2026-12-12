@@ -97,6 +97,56 @@ Ready-to-edit driver scripts are in [`examples/`](examples/) —
 `UNA_Workspace.py` for single analyses and `UNA_Batch.py` for running
 many analyses from a pairings CSV.
 
+## Access elasticity in flow runs
+
+With `flow_decay_method = "gravity_power"`, places with better access send
+more trips:
+
+```
+trips = origin weight × (access / average access) ^ elasticity
+```
+
+- **Access** is the gravity of the origin in this flow run: every destination
+  it can reach, counted by weight and distance decay.
+- **Average access** is worked out during the run. It is the mean access of
+  all origins that reach a destination, weighted by origin weight.
+- **Elasticity** is a number you choose. `0` means access makes no
+  difference. With `0.35`, doubling access gives about 27 % more trips.
+
+```python
+project.settings.flow_decay             = True
+project.settings.flow_decay_method      = "gravity_power"
+project.settings.flow_access_elasticity = 0.35      # required
+project.settings.flow_gravity_reference = "auto"    # the default: average access
+
+project.RunFlow()
+
+print(project.resolved_gravity_reference)           # the average that was used
+```
+
+In a pairing table, add the columns and fill them in for each row:
+
+| name | flow_decay | flow_decay_method | flow_access_elasticity | flow_gravity_reference |
+|---|---|---|---|---|
+| Homes_Parks | True | gravity_power | 0.35 | auto |
+| Homes_Schools | True | gravity_power | 0.20 | auto |
+
+| Setting | Default | What it does |
+|---|---|---|
+| `flow_access_elasticity` | blank | The exponent. Required with `gravity_power`. |
+| `flow_gravity_reference` | `"auto"` | `"auto"`, or a number to use as the average access. |
+| `flow_access_ratio_min`, `flow_access_ratio_max` | blank | Optional limits on `access / average`. |
+
+Good to know:
+
+- **Comparing scenarios:** run the baseline with `"auto"`, then put the number
+  it prints into `flow_gravity_reference` for the other scenarios. Otherwise
+  the average changes between runs and hides part of the difference.
+- It works with both flow engines (`aggregate_flow` and `k_alternatives`).
+- It does not work with `use_nearest_destination = True`.
+- Only each origin's number of trips changes. How trips are split between
+  destinations and which routes they take stay the same.
+
 ## Documentation and tutorials
 
 **Documentation** and **tutorials** for the UNA Python package are found at: https://urban-network-analysis.readthedocs.io/en/latest/index.html

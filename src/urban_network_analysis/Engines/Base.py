@@ -301,6 +301,8 @@ class Base:
             "edge_id": np.arange(len(net.weights), dtype=np.int64),
             col_name: self.edge_flow,
         }
+        if getattr(net, "edge_uid", None) is not None:
+            cols[net.edge_uid_column] = net.edge_uid
         if return_directional and self.edge_flow_AB is not None:
             cols[col_name + "_AB"] = self.edge_flow_AB
             cols[col_name + "_BA"] = self.edge_flow_BA
@@ -328,6 +330,9 @@ class Base:
             self._write_destinations_used_origins(
                 settings, output_folder, file_name, records,
             )
+
+        if getattr(self, "origin_edge_flow", None) is not None:
+            self._write_origin_edge_flow(settings, output_folder, file_name)
 
         if settings.flow_output_routes:
             if getattr(self, "_route_records", None):
@@ -454,6 +459,31 @@ class Base:
         self.logger.log("Flow",
             f"  destinations tracking: {n_used}/{n_dest} destinations "
             f"received trips from {len(records)} (origin, dest) records.", v=1)
+
+    def _write_origin_edge_flow(self, settings, output_folder, file_name):
+        """Write self.origin_edge_flow (flow_track_origin_edges) as
+        <file_name>_origin_edge_flow.feather / .csv — no geometry.
+
+        Columns: origin_idx (row of the origins file), origin_uid (when
+        origin_uid_column is set), edge_id (row of the network file),
+        <network_uid_column> (when set; same name as in the main flow
+        export), <result_prefix>flow (AB + BA).
+        """
+        src = self.origin_edge_flow
+        df = pd.DataFrame({"origin_idx": src["origin_idx"].to_numpy(),
+                           "edge_id": src["edge_id"].to_numpy(dtype=np.int64)})
+        if (settings.origin_uid_column or "").strip():
+            uid = getattr(self.topology.origins, "uid", None)
+            if uid is not None:
+                df.insert(1, "origin_uid", np.asarray(uid)[df["origin_idx"].values])
+        net = self.topology.network
+        if getattr(net, "edge_uid", None) is not None:
+            df[net.edge_uid_column] = np.asarray(net.edge_uid)[df["edge_id"].values]
+        df[settings.result_prefix + "flow"] = src["flow"].to_numpy()
+        write_gdf_outputs(
+            df, settings, output_folder, file_name + "_origin_edge_flow",
+            self.logger, "Flow", desc="origin-edge-flow", write_geojson=False,
+        )
 
     def _write_route_alternatives(self, settings, folder_prefix="", file_name="flow"):
         """Write the complete generated routes as <file_name>_routes.*.

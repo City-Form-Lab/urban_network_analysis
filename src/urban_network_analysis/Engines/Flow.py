@@ -78,6 +78,7 @@ from ..Topology import Topology
 from ..Settings import Settings
 from .Base import Base
 from . import _betweenness_numba as _bnumba
+from ._access_power import AccessPower
 
 try:
     from scipy.sparse import csr_matrix as _scipy_csr
@@ -1498,6 +1499,25 @@ class Flow(Base):
             grav = np.ones(n_dest_active, dtype=np.float64)
             grav_sum = float(n_dest_active)
 
+        # ----- access elasticity (flow_decay_method="gravity_power") ---
+        # The gravity sum is the one "gravity_cap" uses. Taken here so the
+        # collecting pass (see _access_power.py) can stop before routing.
+        power = self._access_power
+        power_factor = 1.0
+        if power is not None:
+            eff_gp = np.maximum(0.0, d_shortest_arr - ns["plateau"])
+            if ns["decay_curve"] == "logistic":
+                decay_gp = 1.0 / (1.0 + np.exp(
+                    ns["beta"] * (eff_gp - ns["gravity_midpoint"])
+                ))
+            else:
+                decay_gp = np.exp(-ns["beta"] * eff_gp)
+            if ns["use_d_weights"]:
+                decay_gp = decay_gp * d_weights[d_node_ids - n_net]
+            power_factor = power.factor(o_pos, float(decay_gp.sum()))
+            if power.collect_only or power_factor <= 0.0:
+                return
+
         # ----- d_idx_lookup --------------------------------------------
         d_idx_lookup_buf.fill(-1)
         for k in range(n_dest_active):
@@ -1677,6 +1697,8 @@ class Flow(Base):
                 ))
             else:
                 origin_factor = math.exp(-ns["beta"] * eff_min)
+        elif ns["decay_method"] == "gravity_power":
+            origin_factor = power_factor      # computed before enumeration
         elif ns["decay_method"] == "destination_decay":
             # Legacy Madina convention: no origin-level factor; each
             # destination's trips are decayed individually below via
@@ -1962,6 +1984,13 @@ class Flow(Base):
         self._origin_tracking_records: list = []
         self._route_records: list = []
         self._route_records_lock  = _th.Lock()
+        # Access elasticity (flow_decay_method="gravity_power"); None = off.
+        self._access_power = (
+            AccessPower(settings, len(self.topology.origins.node_weight))
+            if ns["decay"] and ns["decay_method"] == "gravity_power" else None
+        )
+        self.origin_gravity = None
+        self.resolved_gravity_reference = None
 
         self.logger.log(
             "Flow",
@@ -2049,9 +2078,38 @@ class Flow(Base):
                     n_net + int(d) for d in dest_ilocs
                 )
 
+        power   = self._access_power
+        weights = self.topology.origins.node_weight
+        if power is not None and power.needs_collect_pass:
+            power.collect_only = True
+            self._process_origins_parallel(
+                cluster_dest_nodes, n_edges, ns, show_progress,
+            )
+            power.resolve(weights, ns["use_o_weights"], self.logger, "Flow")
+            power.use_reference_in_loop()
+            # The collecting pass routed nothing; drop its counters.
+            self._assigned_stats = {"no_match": 0, "unreachable": 0}
+
         bw_AB, bw_BA = self._process_origins_parallel(
             cluster_dest_nodes, n_edges, ns, show_progress,
         )
+        if power is not None:
+            power.resolve(weights, ns["use_o_weights"], self.logger, "Flow")
+            scale = power.end_scale
+            if scale != 1.0:
+                bw_AB *= scale
+                bw_BA *= scale
+                if getattr(self, "_node_bw_partial", None) is not None:
+                    self._node_bw_partial *= scale
+                # Route records carry each route's assigned flow (routes
+                # export "route_flow", detour scan "total_flow").
+                if self._route_records:
+                    self._route_records = [
+                        r[:5] + (r[5] * scale,) + r[6:]
+                        for r in self._route_records
+                    ]
+            self.origin_gravity = power.gravity
+            self.resolved_gravity_reference = power.reference
 
         self.edge_flow_AB = bw_AB
         self.edge_flow_BA = bw_BA

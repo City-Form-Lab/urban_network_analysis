@@ -190,6 +190,25 @@ class Topology:
             if self.network.start_nodes  is None:
                 has_node_data = False
 
+        uid_col = (settings.network_uid_column or '').strip()
+        if uid_col and uid_col in gdf.columns:
+            self.network.edge_uid_column = uid_col
+            self.network.edge_uid = gdf[uid_col].values
+        else:
+            self.network.edge_uid_column = None
+            self.network.edge_uid = None
+
+        # Origin-edge tracking (flow_track_origin_edges): resolve the tracked
+        # edge ids here, while the network's attribute columns are loaded.
+        self.network.tracked_edge_ids = self._resolve_tracked_edges(
+            gdf, getattr(settings, 'flow_track_origin_edges', None))
+        if self.network.tracked_edge_ids is not None:
+            n_tr = len(self.network.tracked_edge_ids)
+            self.logger.log("Network added",
+                f"Origin-edge tracking on {n_tr:,} of {len(gdf):,} edges."
+                + (" WARNING: the selection is empty, the origin-edge table will be empty."
+                   if n_tr == 0 else ""), v=1)
+
         self.network.BuildTopology(discard_redundant_edges=False, precision=settings.network_precision)
 
         # self.BuildTurnPenalties( turn_angle_threshold=settings.turn_threshold, turn_penalty=settings.turn_penalty, store_zero_penalties=False)
@@ -629,6 +648,59 @@ class Topology:
             turn_penalty=turn_penalty,
             store_zero_penalties=store_zero_penalties,
         )
+
+    @staticmethod
+    def _resolve_tracked_edges(gdf, spec):
+        """Edge ids (sorted int64 row positions of `gdf`) for flow_track_origin_edges, or None when off.
+
+        spec: None / "" → off; "all" → every edge; "<col>[,<col>...]" → edges where any listed
+        column is non-zero / true (NaN counts as 0); list / array → those edge ids.
+        """
+        if spec is None:
+            return None
+        n = len(gdf)
+        if not isinstance(spec, str):
+            raw = np.asarray(spec)
+            if raw.size and not np.issubdtype(raw.dtype, np.integer):
+                as_float = raw.astype(np.float64)
+                if not np.all(np.isfinite(as_float) & (as_float == np.round(as_float))):
+                    raise ValueError(
+                        "flow_track_origin_edges: edge ids must be integers "
+                        f"(got dtype {raw.dtype}).")
+            ids = np.unique(raw.astype(np.int64))
+            if ids.size and (ids.min() < 0 or ids.max() >= n):
+                raise ValueError(
+                    f"flow_track_origin_edges: edge ids must be in [0, {n - 1}], "
+                    f"got range [{ids.min()}, {ids.max()}].")
+            return ids
+        s = spec.strip()
+        if not s:
+            return None
+        if s.lower() == 'all':
+            return np.arange(n, dtype=np.int64)
+        cols = [c.strip() for c in s.split(',') if c.strip()]
+        missing = [c for c in cols if c not in gdf.columns]
+        if missing:
+            raise ValueError(
+                f"flow_track_origin_edges: network column(s) {missing} not found "
+                f"(expected 'all', column name(s), or edge ids).")
+        mask = np.zeros(n, dtype=bool)
+        for c in cols:
+            v = gdf[c]
+            if pd.api.types.is_bool_dtype(v.dtype):          # bool and nullable 'boolean'
+                mask |= v.fillna(False).to_numpy(dtype=bool)
+                continue
+            num = pd.to_numeric(v, errors='coerce')
+            blank = v.astype(str).str.strip() == ''          # "" = missing, like NaN
+            bad = num.isna() & v.notna() & ~blank
+            if bad.any():
+                # Text values ("yes", "True", ...) would silently select nothing.
+                raise ValueError(
+                    f"flow_track_origin_edges: column {c!r} has {int(bad.sum())} "
+                    f"non-numeric value(s) (e.g. {v[bad].iloc[0]!r}); use a numeric "
+                    f"or boolean column (non-zero / true = tracked).")
+            mask |= num.fillna(0).to_numpy(dtype=np.float64) != 0
+        return np.flatnonzero(mask).astype(np.int64)
 
     def BuildAccessPoints(self, source_file : str, cost_attribute: str = "Count", default_cost: float = 1, uid_attribute: str = None, label: str = "Access points") -> AccessPoints:
 
@@ -1137,6 +1209,7 @@ class Network:
 
     node_flow : np.ndarray = None # optional, stores node flow values after computation
     edge_flow : np.ndarray = None # optional, stores edge flow values after computation
+    tracked_edge_ids: np.ndarray = None # optional, edge ids whose per-origin flow is recorded (flow_track_origin_edges)
 
     mask: np.ndarray = None # optional, can be used to store boolean mask for edges that are included in the topology (e.g. after discarding redundant edges or applying filters)
 

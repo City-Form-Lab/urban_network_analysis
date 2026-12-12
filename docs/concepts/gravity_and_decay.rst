@@ -261,6 +261,21 @@ distributions; the resolved value is logged and echoed in the saved
 settings. For scenario comparisons, auto-derive on the baseline and
 pin the resolved number in the scenario leg.
 
+gravity_power — access elasticity
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. math::
+
+   T(o) = W(o) \cdot \left(\frac{G(o)}{G_{\text{ref}}}\right)^{\varepsilon}
+
+``G(o)`` is the gravity sum above, ``G_ref`` is
+:py:data:`../user_guide/settings_reference:flow_gravity_reference` and
+``ε`` is
+:py:data:`../user_guide/settings_reference:flow_access_elasticity`. An
+origin with average access sends its weight; better-connected origins send
+more and the others less. There is no saturation. ``ε = 0`` removes the
+effect of access.
+
 destination_decay — the legacy Madina convention
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

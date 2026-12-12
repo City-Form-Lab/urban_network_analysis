@@ -509,6 +509,12 @@ class UNA:
 
         self.flow.Centrality(self.settings)
 
+        # Access elasticity: record the reference gravity actually used
+        # (provenance, as for an automatic flow_gravity_cap).
+        self.resolved_gravity_reference = self.flow.resolved_gravity_reference
+        if self.resolved_gravity_reference is not None:
+            self.settings.flow_gravity_reference = self.resolved_gravity_reference
+
         if self.settings.output_folder is None:
             self.settings.output_folder =  os.path.join(self.settings.data_folder, "Results")
 

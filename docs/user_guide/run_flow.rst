@@ -140,6 +140,8 @@ the shape of the output:
        destination; ``"gravity_cap"`` to total gravity — set
        ``flow_gravity_cap`` to a number, or to a percentile string
        like ``"p95"`` to derive it automatically.
+       ``"gravity_power"`` scales trips by access to the power
+       ``flow_access_elasticity``.
        ``"destination_decay"`` reproduces the legacy Madina
        convention.
    * - :py:data:`settings_reference:turns`

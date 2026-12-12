@@ -43,6 +43,7 @@ class Settings:
     network_precision: int = 3 # Define the number of decimal places to round network costs to, for more efficient graph processing (optional)
     network_saved_nodes: bool = False # Define if the node information from the original network file should be preserved in the internal graph representation (optional, default=false). If false, only the node IDs and their connectivity are preserved, which can save memory and speed up processing for large networks. Node id is saved as _node_start_id and _node_end_id in the output files.
     network_load_nodes: bool = True # if True and curve has _node_start_id and _node_end_id is present then we will try to load nodes
+    network_uid_column: str = ""  # Column in the network data to carry through as edge identifier in output files (e.g. "__GUID"). If empty, output uses sequential edge_id.
 
     ##——— CHOOSE WHICH ACCESSIBILITY INDICES TO COMPUTE———
 
@@ -187,7 +188,13 @@ class Settings:
     # destinations while contributing little decayed volume itself),
     # which is why "gravity_cap" superseded it. flow_gravity_cap is
     # ignored in this mode.
-    flow_decay_method: Literal["closest", "gravity_cap", "destination_decay"] = "closest"
+    #
+    # "gravity_power" — trips = weight x (gravity / flow_gravity_reference)
+    # ** flow_access_elasticity. Unlike "gravity_cap" it never saturates,
+    # and the elasticity sets how strongly trips respond to access (0 = not
+    # at all: every origin that reaches a destination sends its full
+    # weight). flow_gravity_cap is ignored in this mode.
+    flow_decay_method: Literal["closest", "gravity_cap", "destination_decay", "gravity_power"] = "closest"
     # flow_gravity_cap accepts either a NUMBER (the cap value in
     # destination-weight × decay units, or count units if
     # flow_destination_weights = False) or a PERCENTILE STRING such as
@@ -202,6 +209,24 @@ class Settings:
     # the cap on the BASELINE run and pin the resolved number in the
     # scenario run — do not let both legs auto-derive.
     flow_gravity_cap: float | str = 1.0         # Required if decay_method = "gravity_cap"
+
+    # Access elasticity (flow_decay_method = "gravity_power" only):
+    #   flow_access_elasticity  the exponent. Required in this mode.
+    #   flow_gravity_reference  the gravity at which an origin sends exactly
+    #       its weight. "auto" = mean gravity over origins with gravity > 0,
+    #       weighted by origin weight, or a number > 0. The resolved number is
+    #       logged and written back to this field, so saved settings echo it
+    #       (and a second RunFlow() on the same settings object reuses it;
+    #       set "auto" again to re-derive). Origins are compared with this
+    #       run's average, so for scenario comparisons derive it on the
+    #       BASELINE run and pin the number in the scenario run.
+    #   flow_access_ratio_min / _max  optional limits on gravity / reference,
+    #       applied before the exponent. None = no limit. "auto" with a limit
+    #       needs one extra pass over the origins (distances only).
+    flow_access_elasticity: float | None = None
+    flow_gravity_reference: float | str = "auto"
+    flow_access_ratio_min: float | None = None
+    flow_access_ratio_max: float | None = None
 
     flow_path_detour_penalty: Literal["equal", "exponential", "logistic"] = "logistic"
 
@@ -302,6 +327,30 @@ class Settings:
 
     flow_track_origins_per_destination: bool = False
     flow_compute_node_flow: bool = False
+
+    # Origin-edge tracking (aggregate_flow engine only).  Records how much
+    # of each origin's flow lands on a chosen set of network edges and
+    # exports it as <file_name>_origin_edge_flow.* — a long table with one
+    # row per (origin, tracked edge) pair carrying flow:
+    #   origin_idx (row of the origins file), [origin uid column],
+    #   edge_id (row of the network file), [network uid column], flow
+    #   (AB + BA, same units as edge flow).
+    # Summed over origins it reproduces edge_flow on the tracked edges, so
+    # any per-origin reweighting (e.g. by origin attributes) can be done
+    # after one run, without rerunning the flow.
+    # Values:
+    #   None / ""                 off (default)
+    #   "all"                     every network edge (the table can get large)
+    #   "<col>" or "<col>,<col>"  network column(s): an edge is tracked when
+    #                             any of them is non-zero / true
+    #   list / array of ints      edge ids (Python API only)
+    # Size: one row per (origin, tracked edge it loads), so "all" on a large
+    # network can reach hundreds of millions of rows — prefer a column / id
+    # selection.  Each origin costs two gathers over the tracked edges.
+    # Rows are exact for the run they come from; with an automatic
+    # flow_gravity_cap ("p95", ...) the cap depends on all origins, so a
+    # rerun with a subset of origins is not comparable row by row.
+    flow_track_origin_edges: str | list | None = None
 
     # NOTE (v2.4.3): the previous KNN-based elastic feature
     # (flow_elastic_origin_weight, flow_elastic_min_factor,
@@ -458,9 +507,14 @@ class Settings:
                     s = str(raw).strip().lower()
                     value = s in ('true', 't', '1', 'yes', 'y')
                 elif key in ('flow_gravity_cap',
-                             'flow_route_enumeration_logistic_midpoint'):
+                             'flow_route_enumeration_logistic_midpoint',
+                             'flow_gravity_reference',
+                             'flow_access_elasticity',
+                             'flow_access_ratio_min', 'flow_access_ratio_max'):
                     # Dual-type fields: a number, or a string mode
-                    # ("p95"/"max" for the cap, "auto" for the midpoint).
+                    # ("p95"/"max" for the cap, "auto" for the midpoint
+                    # and the gravity reference). Anything else stays a
+                    # string so Validation() can reject it.
                     s = str(raw).strip()
                     try:
                         value = float(s)
@@ -620,6 +674,73 @@ class Settings:
                         f"string like 'p95' to derive it automatically."
                     )
 
+        # Access elasticity settings belong to flow_decay_method='gravity_power'.
+        if self.flow_decay_method == 'gravity_power':
+            def _num(name, required=False, positive=False):
+                val = getattr(self, name)
+                if val is None or (isinstance(val, str) and not val.strip()):
+                    if required:
+                        errors.append(
+                            f"{name} is required when "
+                            f"flow_decay_method='gravity_power'."
+                        )
+                    setattr(self, name, None)
+                    return None
+                try:
+                    num = float(val)
+                except (TypeError, ValueError):
+                    num = float('nan')
+                if not np.isfinite(num) or (positive and num <= 0.0):
+                    errors.append(
+                        f"{name} must be a finite number"
+                        + (" > 0" if positive else "") + f"; got {val!r}."
+                    )
+                    return None
+                setattr(self, name, num)
+                return num
+
+            if not self.flow_decay:
+                errors.append(
+                    "flow_decay_method='gravity_power' requires flow_decay=True."
+                )
+            if self.use_nearest_destination:
+                errors.append(
+                    "flow_decay_method='gravity_power' cannot be combined with "
+                    "use_nearest_destination=True: access needs all reachable "
+                    "destinations."
+                )
+            _num('flow_access_elasticity', required=True)
+            ref = self.flow_gravity_reference
+            if isinstance(ref, str) and ref.strip().lower() == 'auto':
+                self.flow_gravity_reference = 'auto'
+            elif ref is None or (isinstance(ref, str) and not ref.strip()):
+                self.flow_gravity_reference = 'auto'
+            else:
+                try:
+                    num = float(ref)
+                except (TypeError, ValueError):
+                    num = float('nan')
+                if not np.isfinite(num) or num <= 0.0:
+                    errors.append(
+                        f"flow_gravity_reference must be 'auto' or a number > 0; "
+                        f"got {ref!r}."
+                    )
+                else:
+                    self.flow_gravity_reference = num
+            lo = _num('flow_access_ratio_min', positive=True)
+            hi = _num('flow_access_ratio_max', positive=True)
+            if lo is not None and hi is not None and lo > hi:
+                errors.append(
+                    f"flow_access_ratio_min ({lo}) must not exceed "
+                    f"flow_access_ratio_max ({hi})."
+                )
+        elif self.flow_access_elasticity is not None:
+            errors.append(
+                f"flow_access_elasticity is set but flow_decay_method="
+                f"{self.flow_decay_method!r} ignores it. Set "
+                f"flow_decay_method='gravity_power', or leave it blank."
+            )
+
         if self.search_radius <= 0:
             errors.append("search_radius must be > 0")
 
@@ -635,6 +756,14 @@ class Settings:
         if engine not in ('k_alternatives', 'aggregate_flow'):
             errors.append(
                 f"flow_engine must be 'k_alternatives' or 'aggregate_flow', got {engine!r}"
+            )
+
+        track = self.flow_track_origin_edges
+        track_on = (track is not None and not isinstance(track, str)) or bool((track or '').strip())
+        if track_on and engine != 'aggregate_flow':
+            errors.append(
+                "flow_track_origin_edges requires flow_engine='aggregate_flow' "
+                f"(got {engine!r})."
             )
 
         # Route-alternatives output (v2.5.2).

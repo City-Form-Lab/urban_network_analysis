@@ -111,6 +111,7 @@ import concurrent.futures
 
 import networkx as nx
 import numpy as np
+import pandas as pd
 import numba as nb
 from scipy.sparse import csr_matrix as _scipy_csr
 from scipy.sparse.csgraph import dijkstra as _scipy_dijkstra
@@ -119,6 +120,7 @@ from ..Settings import Settings
 from ..Topology import Topology
 from .Base import Base
 from . import _betweenness_numba as _bnumba
+from ._access_power import AccessPower
 
 
 _VALID_METHODS = ("none", "exponential", "logistic")
@@ -752,6 +754,17 @@ class AggregateFlow(Base):
         self._assigned_stats      = {"no_match": 0, "unreachable": 0}
         self._assigned_stats_lock = threading.Lock()
         self._origin_tracking_records: list = []
+        # Origin-edge tracking (settings.flow_track_origin_edges): edge ids
+        # resolved by Topology.AddNetwork; None = off.
+        self._track_edges = getattr(self.topology.network, "tracked_edge_ids", None)
+        self.origin_edge_flow = None
+        # Access elasticity (flow_decay_method="gravity_power"); None = off.
+        self._access_power = (
+            AccessPower(settings, len(self.topology.origins.node_weight))
+            if ns["decay"] and ns["decay_method"] == "gravity_power" else None
+        )
+        self.origin_gravity = None
+        self.resolved_gravity_reference = None
 
         self.logger.log(
             "AggregateFlow",
@@ -861,7 +874,8 @@ class AggregateFlow(Base):
                 v=1,
             )
 
-            self._process_origins_aggregate_turns(dest_grad_sparse, ns)
+            self._run_origin_loop(self._process_origins_aggregate_turns,
+                                  dest_grad_sparse, ns)
         else:
             # ---- NODE-GRAPH PATH (unchanged) -------------------------
             # Precompute backward Dijkstras (distances + predecessor
@@ -877,7 +891,8 @@ class AggregateFlow(Base):
             )
 
             # Origin loop.
-            self._process_origins_aggregate(dest_grad_sparse, ns)
+            self._run_origin_loop(self._process_origins_aggregate,
+                                  dest_grad_sparse, ns)
 
         # Assemble undirected edge_flow.
         self.edge_flow = self.edge_flow_AB + self.edge_flow_BA
@@ -892,6 +907,60 @@ class AggregateFlow(Base):
             f"mean={self.edge_flow.mean():.4f}, "
             f"nonzero={int(np.count_nonzero(self.edge_flow))}",
             v=1,
+        )
+
+    def _run_origin_loop(self, process, dest_grad_sparse, ns) -> None:
+        """Run the origin loop. With flow_decay_method="gravity_power" also
+        resolve the reference gravity and apply it to every flow output
+        (see _access_power.py)."""
+        power = self._access_power
+        if power is None:
+            process(dest_grad_sparse, ns)
+            return
+
+        weights = self.topology.origins.node_weight
+        if power.needs_collect_pass:
+            power.collect_only = True
+            process(dest_grad_sparse, ns)
+            power.resolve(weights, ns["use_o_weights"], self.logger, "AggregateFlow")
+            power.use_reference_in_loop()
+
+        process(dest_grad_sparse, ns)
+        power.resolve(weights, ns["use_o_weights"], self.logger, "AggregateFlow")
+
+        scale = power.end_scale
+        if scale != 1.0:
+            self.edge_flow_AB *= scale
+            self.edge_flow_BA *= scale
+            if self.node_flow is not None:
+                self.node_flow *= scale
+            if self.origin_edge_flow is not None:
+                self.origin_edge_flow["flow"] *= scale
+        self.origin_gravity = power.gravity
+        self.resolved_gravity_reference = power.reference
+
+    def _collect_origin_edge_flow(self, track_rec) -> None:
+        """Merge the per-thread origin-edge records into self.origin_edge_flow
+        (DataFrame origin_idx, edge_id, flow; sorted by origin, edge)."""
+        if self._track_edges is None:
+            self.origin_edge_flow = None
+            return
+
+        def _cat(i, dtype):
+            parts = [a for rec in track_rec for a in rec[i]]
+            return np.concatenate(parts) if parts else np.zeros(0, dtype=dtype)
+
+        o = _cat(0, np.int32)
+        e = _cat(1, np.int32)
+        f = _cat(2, np.float64)
+        order = np.lexsort((e, o))
+        self.origin_edge_flow = pd.DataFrame(
+            {"origin_idx": o[order], "edge_id": e[order], "flow": f[order]})
+        self.logger.log(
+            "AggregateFlow",
+            f"Origin-edge tracking: {len(o):,} (origin, edge) records from "
+            f"{np.unique(o).size:,} origins on {np.unique(e).size:,} of "
+            f"{len(self._track_edges):,} tracked edges.", v=1,
         )
 
     def _accumulate_observer_flows(self, bw_AB, bw_BA) -> None:
@@ -1081,6 +1150,15 @@ class AggregateFlow(Base):
             local_node  = [_empty_node] * n_threads
         local_n_gap    = [0]   * n_threads
         local_worst    = [0.0] * n_threads
+        # Origin-edge tracking: per-thread (origin, edge, flow) record lists.
+        track_E   = self._track_edges
+        track_rec = [([], [], []) for _ in range(n_threads)]
+        # Access elasticity: the collecting pass reads distances only.
+        power   = self._access_power
+        collect = power is not None and power.collect_only
+        d_range = range(0) if collect else range(n_dest)
+        if collect:
+            track_E = None
 
         # Progress tracking (~100 log lines over the run, thread-safe).
         progress_lock = threading.Lock()
@@ -1098,8 +1176,14 @@ class AggregateFlow(Base):
             # per-destination storage.
             dd_buf = np.full(n_total_nodes, np.inf, dtype=np.float64)
             pd_buf = np.full(n_total_nodes, -9999, dtype=np.int32)
+            trk_o, trk_e, trk_f = track_rec[slot]
 
             for o_pos in range(slot, n_origins, n_threads):
+                # Origin-edge tracking: this thread's totals on the tracked
+                # edges before routing o_pos; the difference afterwards is
+                # exactly o_pos's flow (nothing else writes these buffers).
+                if track_E is not None:
+                    trk_before = buf_AB[track_E] + buf_BA[track_E]
                 o_weight = float(origins.node_weight[o_pos])
                 if use_o_weights and o_weight == 0.0:
                     # Empty-weight origin — still counts as processed for
@@ -1132,9 +1216,10 @@ class AggregateFlow(Base):
                         radius, gravity_beta, decay_on, decay_curve_dcy,
                         use_nearest, use_d_weights,
                         ns["decay_method"], float(ns["gravity_cap"]),
+                        power, o_pos,
                     )
 
-                    for d_idx in range(n_dest):
+                    for d_idx in d_range:
                         d_shortest = float(d_shortest_arr[d_idx])
                         trip_vol   = float(trip_vols[d_idx])
                         if trip_vol <= 0.0 or not np.isfinite(d_shortest):
@@ -1188,6 +1273,10 @@ class AggregateFlow(Base):
                             if gap > local_worst[slot]:
                                 local_worst[slot] = gap
 
+                if track_E is not None:
+                    _record_origin_edges(o_pos, track_E, buf_AB, buf_BA,
+                                         trk_before, trk_o, trk_e, trk_f)
+
                 # Progress update — cheap counter increment under lock,
                 # periodic log line with rate + ETA.
                 with progress_lock:
@@ -1228,6 +1317,8 @@ class AggregateFlow(Base):
             self.edge_flow_BA += local_BA[slot]
             if self.node_flow is not None:
                 self.node_flow += local_node[slot]
+        if not collect:
+            self._collect_origin_edge_flow(track_rec)
 
         n_gap     = sum(local_n_gap)
         worst_gap = max(local_worst) if local_worst else 0.0
@@ -1403,6 +1494,14 @@ class AggregateFlow(Base):
             local_node  = [_empty_node] * n_threads
         local_n_gap = [0]   * n_threads
         local_worst = [0.0] * n_threads
+        track_E   = self._track_edges
+        track_rec = [([], [], []) for _ in range(n_threads)]
+        # Access elasticity: the collecting pass reads distances only.
+        power   = self._access_power
+        collect = power is not None and power.collect_only
+        d_range = range(0) if collect else range(n_dest)
+        if collect:
+            track_E = None
 
         progress_lock = threading.Lock()
         n_done        = [0]
@@ -1414,8 +1513,11 @@ class AggregateFlow(Base):
             buf_node = local_node[slot]
             dd_buf = np.full(n_states, np.inf, dtype=np.float64)
             pd_buf = np.full(n_states, -9999, dtype=np.int32)
+            trk_o, trk_e, trk_f = track_rec[slot]
 
             for o_pos in range(slot, n_origins, n_threads):
+                if track_E is not None:
+                    trk_before = buf_AB[track_E] + buf_BA[track_E]
                 o_weight = float(origins.node_weight[o_pos])
                 if use_o_weights and o_weight == 0.0:
                     pass
@@ -1439,9 +1541,10 @@ class AggregateFlow(Base):
                         radius, gravity_beta, decay_on, decay_curve_dcy,
                         use_nearest, use_d_weights,
                         ns["decay_method"], float(ns["gravity_cap"]),
+                        power, o_pos,
                     )
 
-                    for d_idx in range(n_dest):
+                    for d_idx in d_range:
                         d_shortest = float(d_shortest_arr[d_idx])
                         trip_vol   = float(trip_vols[d_idx])
                         if trip_vol <= 0.0 or not np.isfinite(d_shortest):
@@ -1488,6 +1591,10 @@ class AggregateFlow(Base):
                             if gap > local_worst[slot]:
                                 local_worst[slot] = gap
 
+                if track_E is not None:
+                    _record_origin_edges(o_pos, track_E, buf_AB, buf_BA,
+                                         trk_before, trk_o, trk_e, trk_f)
+
                 with progress_lock:
                     n_done[0] += 1
                     done = n_done[0]
@@ -1523,6 +1630,8 @@ class AggregateFlow(Base):
             self.edge_flow_BA += local_BA[slot]
             if self.node_flow is not None:
                 self.node_flow += local_node[slot]
+        if not collect:
+            self._collect_origin_edge_flow(track_rec)
 
         n_gap     = sum(local_n_gap)
         worst_gap = max(local_worst) if local_worst else 0.0
@@ -1547,10 +1656,22 @@ class AggregateFlow(Base):
 # Trip-volume helper — same semantics as Flow's inline math.
 # ======================================================================
 
+def _record_origin_edges(o_pos, track_E, buf_AB, buf_BA, before,
+                         out_o, out_e, out_f) -> None:
+    """Origin-edge tracking: append origin o_pos's flow on the tracked edges
+    (thread buffer totals now minus `before`, non-zero entries only)."""
+    d  = buf_AB[track_E] + buf_BA[track_E] - before
+    nz = np.flatnonzero(d)
+    if nz.size:
+        out_o.append(np.full(nz.size, o_pos, dtype=np.int32))
+        out_e.append(track_E[nz].astype(np.int32))
+        out_f.append(d[nz])
+
+
 def _compute_trip_volumes(
     o_weight, dest_weights, d_shortest_arr,
     radius, gravity_beta, decay_on, decay_curve, use_nearest, use_d_weights,
-    decay_method, gravity_cap,
+    decay_method, gravity_cap, power=None, o_pos=-1,
 ):
     """Return per-destination trip volume for this origin.
 
@@ -1561,6 +1682,8 @@ def _compute_trip_volumes(
         split by Huff share (weight · decay).
       * decay on, method='gravity_cap' → total = o_weight · min(Σg/cap, 1);
         split by Huff share.
+      * decay on, method='gravity_power' → total = o_weight · (Σg/ref)^elasticity
+        (power = AccessPower, o_pos = origin index); split by Huff share.
     """
     n_dest = d_shortest_arr.shape[0]
     trips  = np.zeros(n_dest, dtype=np.float64)
@@ -1618,6 +1741,8 @@ def _compute_trip_volumes(
     if decay_method == "gravity_cap":
         cap        = max(gravity_cap, 1e-12)
         total_trip = o_weight * min(total_g / cap, 1.0)
+    elif decay_method == "gravity_power":
+        total_trip = o_weight * power.factor(o_pos, float(total_g))
     else:
         i_near     = int(np.argmin(np.where(reachable, d_shortest_arr, np.inf)))
         total_trip = o_weight * decay[i_near]

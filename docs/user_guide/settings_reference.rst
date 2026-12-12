@@ -117,6 +117,21 @@ every subsequent layer.
    ``_node_end_id`` columns, UNA reuses them instead of rebuilding node
    IDs from geometry. Speeds up loading for pre-processed feather files.
 
+.. py:data:: network_uid_column
+
+   :Type: ``str``
+   :Default: ``""``
+
+   Column in the network layer that carries a unique identifier for each
+   edge (e.g. a GUID or a stable feature ID from your GIS pipeline).
+   When set, the column is carried through to flow output files alongside
+   ``edge_id`` and ``flow``, so results can be joined back to the source
+   network by a meaningful key rather than positional edge order.
+
+   Set via ``una.settings.network_uid_column = "__GUID"`` or as a column
+   in a batch pairings CSV. Leave empty (the default) to omit the UID
+   column from outputs.
+
 
 Selecting accessibility metrics
 -------------------------------
@@ -639,7 +654,7 @@ destinations.
 
 .. py:data:: flow_decay_method
 
-   :Type: ``one of "closest" | "gravity_cap" | "destination_decay"``
+   :Type: ``one of "closest" | "gravity_cap" | "destination_decay" | "gravity_power"``
    :Default: ``"closest"``
 
    How the decay factor is aggregated across an origin's reachable
@@ -662,6 +677,53 @@ destinations.
    destination can reduce total trips. Prefer ``"gravity_cap"`` for new
    analyses; see :doc:`../concepts/gravity_and_decay` for a recipe on
    reproducing Madina results.
+
+   ``"gravity_power"`` scales each origin by its access:
+   ``T(o) = W(o) × (gravity(o) / flow_gravity_reference) ^
+   flow_access_elasticity``. It never saturates. The split over
+   destinations and the routing are unchanged. Not available with
+   ``use_nearest_destination = True`` or ``flow_decay = False``.
+
+.. py:data:: flow_access_elasticity
+
+   :Type: ``float`` or blank
+   :Default: blank
+
+   Exponent of ``"gravity_power"`` (required in that mode). ``0`` ignores
+   access: every origin that reaches a destination sends its full weight.
+   ``0.35`` means that doubling access raises an origin's trips by about
+   27 %. Setting it under any other ``flow_decay_method`` is an error.
+
+.. py:data:: flow_gravity_reference
+
+   :Type: ``"auto"`` or ``float``
+   :Default: ``"auto"``
+
+   Gravity at which an origin sends exactly its weight
+   (``"gravity_power"`` only). ``"auto"`` is the mean gravity of all origins
+   that reach a destination, weighted by origin weight (equal weights if
+   ``flow_origin_weights = False``). It uses the flow run's own gravity and,
+   without ratio limits, needs no extra pass. The number used is logged,
+   written back into the settings, and stored on
+   ``una.resolved_gravity_reference``; the gravity of every origin is on
+   ``una.flow.origin_gravity``.
+
+   .. warning::
+
+      For scenario comparisons, derive the reference on the **baseline**
+      run and pin the number in the scenario run. Otherwise the average
+      moves with access and hides part of the change.
+
+.. py:data:: flow_access_ratio_min
+
+.. py:data:: flow_access_ratio_max
+
+   :Type: ``float`` or blank
+   :Default: blank (no limit)
+
+   Optional limits on ``gravity / flow_gravity_reference``, applied before
+   the exponent (``"gravity_power"`` only). With ``flow_gravity_reference =
+   "auto"`` a limit costs one extra pass over the origins (distances only).
 
 .. py:data:: flow_gravity_cap
 
@@ -998,6 +1060,34 @@ Flow — output and tracking options
    origins routed to each destination. Useful for accessibility
    inequity analysis ("which residential blocks contribute to this
    school's foot traffic?").
+
+.. py:data:: flow_track_origin_edges
+
+   :Type: ``str``, list of edge ids, or blank
+   :Default: blank (off)
+
+   Records how much flow each origin puts on each tracked network edge
+   (``aggregate_flow`` engine only). ``RunFlow()`` then writes
+   ``<file_name>_origin_edge_flow`` (feather / CSV, no geometry): one row
+   per origin and tracked edge the origin loads, with ``origin_idx`` (row
+   of the origins file), ``origin_uid`` (when ``origin_uid_column`` is
+   set), ``edge_id`` (row of the network file), the ``network_uid_column``
+   (when set) and ``flow`` (both directions). The ``origin_idx`` /
+   ``edge_id`` / ``flow`` table is also on ``una.flow.origin_edge_flow``.
+   Summed over origins, it equals the ordinary edge flow.
+
+   - ``"all"`` tracks every edge.
+   - ``"<column>"`` or ``"<column>,<column>"`` tracks the edges where any
+     of these network columns is non-zero / true, e.g. a column that marks
+     the segments with pedestrian counts.
+   - A list of edge ids (Python API only).
+
+   The table has one row per (origin, tracked edge) pair, so ``"all"`` on
+   a large network can reach hundreds of millions of rows; prefer a column
+   or an id list. With an automatic ``flow_gravity_cap`` (``"p95"``, ...)
+   or ``flow_gravity_reference = "auto"`` the rows depend on all origins
+   in the run, so a rerun with a subset of origins is not comparable row
+   by row.
 
 .. py:data:: flow_compute_node_flow
 
