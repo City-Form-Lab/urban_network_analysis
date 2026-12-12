@@ -13,7 +13,12 @@ This page will track changes in future UNA releases.
   ``flow_access_ratio_max`` optionally limit the ratio. Works in both flow
   engines and can be set per row of a pairing table. Existing modes are
   unchanged.
-
+- **Origin-edge tracking.** ``flow_track_origin_edges`` (``"all"``,
+  network column name(s), or a list of edge ids; ``aggregate_flow``
+  engine) records each origin's flow on the tracked edges and writes it
+  as ``<file_name>_origin_edge_flow`` (one row per origin and tracked
+  edge). Summed over origins the table equals the edge flow, so origins
+  can be regrouped or reweighted after one run without rerunning it.
 - **Network edge UID column in flow output.** The ``network_uid_column``
   setting lets you carry a unique-identifier column from your input
   network through to the flow output files. Set

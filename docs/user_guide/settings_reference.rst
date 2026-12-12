@@ -132,8 +132,6 @@ every subsequent layer.
    in a batch pairings CSV. Leave empty (the default) to omit the UID
    column from outputs.
 
-   .. versionadded:: 2.6.1
-
 
 Selecting accessibility metrics
 -------------------------------
@@ -1062,6 +1060,34 @@ Flow — output and tracking options
    origins routed to each destination. Useful for accessibility
    inequity analysis ("which residential blocks contribute to this
    school's foot traffic?").
+
+.. py:data:: flow_track_origin_edges
+
+   :Type: ``str``, list of edge ids, or blank
+   :Default: blank (off)
+
+   Records how much flow each origin puts on each tracked network edge
+   (``aggregate_flow`` engine only). ``RunFlow()`` then writes
+   ``<file_name>_origin_edge_flow`` (feather / CSV, no geometry): one row
+   per origin and tracked edge the origin loads, with ``origin_idx`` (row
+   of the origins file), ``origin_uid`` (when ``origin_uid_column`` is
+   set), ``edge_id`` (row of the network file), the ``network_uid_column``
+   (when set) and ``flow`` (both directions). The ``origin_idx`` /
+   ``edge_id`` / ``flow`` table is also on ``una.flow.origin_edge_flow``.
+   Summed over origins, it equals the ordinary edge flow.
+
+   - ``"all"`` tracks every edge.
+   - ``"<column>"`` or ``"<column>,<column>"`` tracks the edges where any
+     of these network columns is non-zero / true, e.g. a column that marks
+     the segments with pedestrian counts.
+   - A list of edge ids (Python API only).
+
+   The table has one row per (origin, tracked edge) pair, so ``"all"`` on
+   a large network can reach hundreds of millions of rows; prefer a column
+   or an id list. With an automatic ``flow_gravity_cap`` (``"p95"``, ...)
+   or ``flow_gravity_reference = "auto"`` the rows depend on all origins
+   in the run, so a rerun with a subset of origins is not comparable row
+   by row.
 
 .. py:data:: flow_compute_node_flow
 
