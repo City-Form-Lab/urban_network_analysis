@@ -2101,6 +2101,13 @@ class Flow(Base):
                 bw_BA *= scale
                 if getattr(self, "_node_bw_partial", None) is not None:
                     self._node_bw_partial *= scale
+                # Route records carry each route's assigned flow (routes
+                # export "route_flow", detour scan "total_flow").
+                if self._route_records:
+                    self._route_records = [
+                        r[:5] + (r[5] * scale,) + r[6:]
+                        for r in self._route_records
+                    ]
             self.origin_gravity = power.gravity
             self.resolved_gravity_reference = power.reference
 
