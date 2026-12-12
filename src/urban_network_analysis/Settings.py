@@ -128,7 +128,17 @@ class Settings:
 
     flow_detour_ratio: float = 1.05           # Maximum path length as a ratio of the shortest path (1.05 = 5% detour allowed)
     flow_detour_buffer: float = 100.0           # Maximum extra distance allowed for alternative paths (in same units as network distances, e.g. meters)
-    flow_detour_mode: Literal["ratio", "buffer", "min"] = "ratio"
+    # Detour budget rule per OD pair (shortest cost d):
+    #   "ratio"  — budget = d * flow_detour_ratio
+    #   "buffer" — budget = d + flow_detour_buffer
+    #   "min"    — the tighter of the two
+    #   "power"  — budget = d + gamma * d**alpha  (sub-linear excess:
+    #              relative detour tolerance declines with trip length,
+    #              matching observed GPS route-choice behavior; ratio and
+    #              buffer settings are inert in this mode)
+    flow_detour_mode: Literal["ratio", "buffer", "min", "power"] = "ratio"
+    flow_detour_power_gamma: float = 3.5      # "power" mode coefficient (units: meters^(1-alpha))
+    flow_detour_power_alpha: float = 0.55     # "power" mode exponent in [0, 1]; 1 ~ ratio-like, 0 ~ buffer-like
 
     # =========================================================
     # v2.4.3: DECAY MODEL FOR TRIP GENERATION
@@ -138,7 +148,7 @@ class Settings:
     # methods are available, distinguished by `flow_decay_method`:
     #
     #   "closest"   — factor = decay_curve(distance to nearest destination)
-    #                 No additional user input required beyond the curve
+    #                 No additional user input existing beyond the curve
     #                 parameters (beta, plateau, midpoint).  Trip generation
     #                 is fully determined by the distance to your single
     #                 nearest reachable destination.  Adding destinations
@@ -222,7 +232,20 @@ class Settings:
 
     # Decouple path-penalty decay from OD-level gravity decay.
     flow_route_enumeration_beta: float = 0.0
-    flow_route_enumeration_logistic_midpoint: float = 150.0
+    # Logistic path-penalty midpoint: the EXCESS path cost (beyond the
+    # OD pair's shortest cost) at which a route's split weight = 0.5;
+    # steepness is auto-derived as ln(99)/midpoint. Either:
+    #   a number — one global midpoint in cost units (pre-v2.8.1 default
+    #              was 150.0), or
+    #   "auto"   — (default) per-OD midpoint = flow_route_penalty_midpoint_fraction
+    #              x that pair's allowed excess (budget - shortest cost),
+    #              so the weight profile is identical at every trip
+    #              length: 0.99 at the shortest path, 0.5 at the fraction
+    #              point, and (with fraction 0.5) exactly 0.01 at the
+    #              detour-budget edge — the soft penalty fades out right
+    #              where admissibility ends, for any flow_detour_mode.
+    flow_route_enumeration_logistic_midpoint: float | str = "auto"
+    flow_route_penalty_midpoint_fraction: float = 0.5  # kappa, used when midpoint = "auto"
 
     flow_origin_weights: bool = True          # Scale contributions by origin weight
     flow_destination_weights: bool = True     # Use destination weights in gravity-based trip probability (Huff model)
@@ -338,6 +361,86 @@ class Settings:
     # weight, fixing the non-monotonicity that affected the gravity-decay
     # implementation in earlier versions.
 
+    ##——— FACILITY ALLOCATION (engine: FacilityAllocation) ———
+    # Optimal siting of facilities among candidate locations, driven by
+    # RunFacilityAllocation(). Demand = origins layer (origin_weight_column),
+    # candidates = destinations layer; already-existing facilities are
+    # marked by a truthy value in fa_existing_facilities_column on the candidates
+    # layer and are always kept open. search_radius is the cutoff, and
+    # travel is always evaluated TOWARDS the facility (directional
+    # elevation costs accumulate in that direction of travel).
+    #
+    # Problem types:
+    #   "max_access"     — open fa_new_facilities additional facilities so
+    #                      that total demand-weighted access to the nearest
+    #                      open facility is maximized. The access value per
+    #                      demand point mirrors the flow engines'
+    #                      decay_method="closest" trip-generation factor:
+    #                      decay(distance to nearest open facility) using
+    #                      flow_decay_curve / gravity_beta conventions.
+    #                      With flow_decay=False the factor is 1 for any
+    #                      reachable facility, so the objective becomes
+    #                      covered demand (pure coverage maximization).
+    #   "min_facilities" — open as few facilities as possible while
+    #                      covering every demand point that can be covered
+    #                      within search_radius. fa_new_facilities is
+    #                      ignored — the facility count is the output.
+    #   "max_patronage"  — open fa_new_facilities additional facilities to
+    #                      maximize TOTAL TRIPS GENERATED under the
+    #                      gravity-cap trip-generation model: demand i
+    #                      generates w_i x min(1, sum_j g_ij / cap) trips
+    #                      (cap = flow_gravity_cap, NUMERIC existing),
+    #                      where g_ij = dest_weight_j x decay(d_ij), and
+    #                      trips split among open facilities by Huff
+    #                      share — so per-facility outputs show patronage
+    #                      including cannibalization of existing
+    #                      facilities. Facility attractiveness comes from
+    #                      destination_weight_column — the same role
+    #                      destination weights play in RunFlow's Huff
+    #                      model (unit values when the column is unset;
+    #                      supply hypothesized sizes for candidate sites).
+    #                      Greedy solver only.
+    #
+    # fa_solver: "greedy" (default — near-optimal, scales to anything)
+    # or "exact" (MILP via scipy; falls back to greedy with a warning
+    # when the problem is oversized or the solver fails; max_patronage
+    # always uses greedy).
+    #
+    # NOTE: destination_weight_column is IGNORED by max_access and
+    # min_facilities; in max_patronage it supplies facility
+    # attractiveness, exactly as in RunFlow's Huff model.
+    fa_problem_type: Literal["max_access", "min_facilities", "max_patronage"] = "max_access"
+    fa_new_facilities: int = 0                 # facilities to ADD beyond existing ones; 0 (default) = evaluation run: allocate demand to existing facilities only
+    fa_existing_facilities_column: str | None = None      # truthy column on candidates layer; None/blank = no existing facilities
+    fa_solver: Literal["greedy", "exact"] = "greedy"
+
+    ##——— DETOURS (Tool: Detours, via RunDetours) ———
+    # Finds point pairs whose shortest network route is much longer than
+    # the straight line between them, and outputs a straight LineString
+    # per flagged pair (candidate crosswalks / through-block links).
+    # detour_mode="od" evaluates origins_file x destinations_file
+    # pairs; detour_mode="audit" (default) ignores those files and runs
+    # a wholesale network-permeability audit: every network node (plus
+    # segment midpoints) is paired with every other within
+    # detour_pair_radius. All distances are in the network's native
+    # units ("d" columns = distance).
+    detour_mode: Literal["audit", "od"] = "audit"
+    detour_pair_radius: float = 150.0         # max straight-line separation for candidate pairs
+    detour_circuity_threshold: float = 3.0    # flag when network_d / euclid_d exceeds this (X)
+    detour_network_cutoff: float = 25.0       # stop network searches beyond cutoff x euclid_d (pair reported unreachable)
+    detour_include_midpoints: bool = True     # audit mode: include segment midpoints as candidate points
+    detour_output_all_pairs: bool = False     # True = write every candidate pair with its circuity; False = flagged pairs only
+    detour_study_area_file: str | None = None # optional polygon file; audit candidate points are clipped to it
+    # Route-chain detour scan (k_alternatives flow runs only): after the
+    # flow run, every enumerated route is scanned for point pairs (its
+    # own nodes and segment midpoints) whose ALONG-ROUTE separation
+    # exceeds detour_circuity_threshold x their straight-line distance
+    # within detour_pair_radius. Each unique pair is written ONCE with
+    # n_routes / n_od_pairs / total_flow aggregated across all routes
+    # exhibiting it, so detour locations rank by how much predicted
+    # demand suffers them (total_flow is the headline column).
+    flow_detour_scan: bool = False
+
     ##——— BATCH COMPOSITE OUTPUT (Tool: BatchCompositor) ———
     # When RunBatch runs several rows against a shared origins layer, these
     # settings ask UNA to also assemble a single joint output file with one
@@ -347,7 +450,8 @@ class Settings:
     batch_composite_output: bool = False                 # master switch — off = current per-row behavior only
     batch_composite_result_column: Literal[
         "reach", "gravity_exponential", "gravity_logistic",
-        "knn_access", "edge_flow", "node_flow"
+        "knn_access", "edge_flow", "node_flow",
+        "fa_access", "fa_covered"
     ] = "knn_access"                                     # which engine attribute to include per row
     batch_composite_column_prefix: str = ""              # prepended to each per-row column name; blank uses row's `name`
     batch_composite_sum_column_name: str = "composite_sum"  # column name for the row-wise sum
@@ -379,6 +483,9 @@ class Settings:
 
         valid_fields = {f.name: f for f in _dc.fields(self)}
         for key, raw in row.items():
+            # Tolerate stray whitespace / line breaks in CSV headers
+            # (easily introduced when editing pairing tables by hand).
+            key = str(key).strip()
             if key not in valid_fields:
                 continue
             if raw is None or str(raw).strip() in ('', 'nan', 'NaN', 'NaT'):
@@ -399,11 +506,15 @@ class Settings:
                 elif default is not _dc.MISSING and isinstance(default, bool):
                     s = str(raw).strip().lower()
                     value = s in ('true', 't', '1', 'yes', 'y')
-                elif key in ('flow_gravity_cap', 'flow_gravity_reference',
+                elif key in ('flow_gravity_cap',
+                             'flow_route_enumeration_logistic_midpoint',
+                             'flow_gravity_reference',
                              'flow_access_elasticity',
                              'flow_access_ratio_min', 'flow_access_ratio_max'):
-                    # Number, or a string ("p95", "max", "auto"). Anything
-                    # else stays a string so Validation() can reject it.
+                    # Dual-type fields: a number, or a string mode
+                    # ("p95"/"max" for the cap, "auto" for the midpoint
+                    # and the gravity reference). Anything else stays a
+                    # string so Validation() can reject it.
                     s = str(raw).strip()
                     try:
                         value = float(s)
@@ -684,6 +795,31 @@ class Settings:
         if buf < 0.0:
             errors.append(f"flow_detour_buffer must be >= 0, got {buf}")
 
+        gamma = float(self.flow_detour_power_gamma)
+        alpha = float(self.flow_detour_power_alpha)
+        if gamma < 0.0:
+            errors.append(f"flow_detour_power_gamma must be >= 0, got {gamma}")
+        if not (0.0 <= alpha <= 1.0):
+            errors.append(f"flow_detour_power_alpha must be in [0, 1], got {alpha}")
+
+        mp = self.flow_route_enumeration_logistic_midpoint
+        if isinstance(mp, str):
+            if mp.strip().lower() != "auto":
+                errors.append(
+                    "flow_route_enumeration_logistic_midpoint must be a "
+                    f"positive number or 'auto', got {mp!r}"
+                )
+            kappa = float(self.flow_route_penalty_midpoint_fraction)
+            if kappa <= 0.0:
+                errors.append(
+                    "flow_route_enumeration_logistic_midpoint='auto' requires "
+                    f"flow_route_penalty_midpoint_fraction > 0, got {kappa}"
+                )
+        elif float(mp) < 0.0:
+            errors.append(
+                f"flow_route_enumeration_logistic_midpoint must be >= 0, got {mp}"
+            )
+
         if (self.flow_decay
                 and self.flow_decay_method == 'closest'
                 and self.flow_decay_curve == 'logistic'):
@@ -694,6 +830,36 @@ class Settings:
                     "requires gravity_logistic_midpoint > 0 (distance at which the "
                     f"factor = 0.5); got {midpoint!r}."
                 )
+
+        # Facility allocation (fa_problem_type / fa_solver Literals are
+        # validated by the generic Literal check above).
+        # fa_new_facilities = 0 is a valid EVALUATION run: no siting,
+        # allocation computed for the existing facilities alone
+        # (baseline access / patronage of the existing configuration).
+        if int(self.fa_new_facilities) < 0 \
+                and self.fa_problem_type in ("max_access", "max_patronage"):
+            errors.append(
+                f"fa_new_facilities must be >= 0 for "
+                f"fa_problem_type='{self.fa_problem_type}' "
+                f"(0 = evaluate the existing facilities only); "
+                f"got {self.fa_new_facilities}."
+            )
+
+        # Detours tool.
+        if float(self.detour_pair_radius) <= 0.0:
+            errors.append(
+                f"detour_pair_radius must be > 0, got {self.detour_pair_radius}")
+        if float(self.detour_circuity_threshold) <= 1.0:
+            errors.append(
+                f"detour_circuity_threshold must be > 1 (network routes are "
+                f"never shorter than straight lines), got "
+                f"{self.detour_circuity_threshold}")
+        if float(self.detour_network_cutoff) <= float(self.detour_circuity_threshold):
+            errors.append(
+                f"detour_network_cutoff ({self.detour_network_cutoff}) must "
+                f"exceed detour_circuity_threshold "
+                f"({self.detour_circuity_threshold}) — the search must reach "
+                f"at least as far as the flagging threshold.")
 
         k_new = int(self.flow_k_nearest_destinations)
         k_old = int(self.flow_max_destinations_per_origin)

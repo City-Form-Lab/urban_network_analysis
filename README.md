@@ -1,5 +1,7 @@
 # UNA — Urban Network Analysis
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23120398.svg)](https://doi.org/10.5281/zenodo.23120398)
+
 UNA is a free, open-source Python package for computing **accessibility**
 and **pedestrian-flow** metrics on spatial networks, developed by
 Andres Sevtsuk and Raul Kalvo at the
@@ -65,12 +67,13 @@ pip install --upgrade git+https://github.com/City-Form-Lab/urban_network_analysi
 ```python
 import urban_network_analysis
 urban_network_analysis.about()
-# UNA — Urban Network Analysis, version 2.6.0 (last public commit: 2026-09-13)
+# UNA — Urban Network Analysis, version X.Y.Z (last public commit: YYYY-MM-DD)
 # The urban_network_analysis Python package is developed by the MIT City Form Lab. Website: http://cityform.mit.edu/
 ```
 
+The printed version and commit date reflect your installed copy.
 (`urban_network_analysis.__version__` still returns the bare version
-string, e.g. `"2.6.0"`.)
+string, e.g. `"2.7.0"`.)
 
 ## Quick start
 
@@ -163,7 +166,15 @@ print(urban_network_analysis.__version__)
 
 ## Citing UNA
 
-If you use UNA in academic work, please cite:
+To cite the software itself:
+
+- Sevtsuk, A., & Kalvo, R. (2026). *urban_network_analysis: the UNA
+  Python package* [Computer software]. Zenodo.
+  https://doi.org/10.5281/zenodo.23120398
+  (this DOI covers all versions; each release also carries its own
+  version DOI on Zenodo — cite that one for exact reproducibility)
+
+If you use UNA in academic work, please also cite the methods papers:
 
 - Sevtsuk, A., & Mekonnen, M. (2012). Urban network analysis: A new
   toolbox for ArcGIS. *Revue Internationale de Géomatique*, 22(2),

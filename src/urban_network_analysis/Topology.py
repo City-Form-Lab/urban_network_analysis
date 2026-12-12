@@ -165,7 +165,11 @@ class Topology:
             if bad.any():
                 n_bad = int(bad.sum())
                 bad_rows = np.where(bad)[0][:10].tolist()
-                weights = np.where(bad, self.network.lengths, weights)
+                # Floor the fallback at 0.01: a DEGENERATE geometry
+                # (zero length) would otherwise re-introduce the very
+                # zero cost this guard removes.
+                weights = np.where(
+                    bad, np.maximum(self.network.lengths, 0.01), weights)
                 self.logger.log(
                     "Network added",
                     f"WARNING: network_weight_column '{network_cost}' has "

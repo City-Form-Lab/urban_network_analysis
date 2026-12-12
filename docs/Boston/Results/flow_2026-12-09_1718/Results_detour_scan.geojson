@@ -1,0 +1,9 @@
+{
+"type": "FeatureCollection",
+"name": "Results_detour_scan",
+"crs": { "type": "name", "properties": { "name": "urn:ogc:def:crs:EPSG::6491" } },
+"xy_coordinate_resolution": 1e-06,
+"features": [
+
+]
+}

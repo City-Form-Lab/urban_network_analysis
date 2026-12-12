@@ -216,7 +216,7 @@ Origins, destinations, and weights
    :Default: ``None``
 
    Column in ``origins_file`` used as a unique identifier for each origin
-   point. Required for ``RunODM()`` (which reports pairwise distances by
+   point. Existing for ``RunODM()`` (which reports pairwise distances by
    origin/destination ID). Optional otherwise, but recommended so output
    files can be joined back to your source data.
 
@@ -588,15 +588,43 @@ method. Both flow engines honor the same detour envelope.
 
 .. py:data:: flow_detour_mode
 
-   :Type: ``one of "ratio" | "buffer" | "min"``
+   :Type: ``one of "ratio" | "buffer" | "min" | "power"``
    :Default: ``"ratio"``
 
    How to compute the detour envelope: ``"ratio"`` uses
    ``flow_detour_ratio`` alone, ``"buffer"`` uses ``flow_detour_buffer``
-   alone, ``"min"`` uses the tighter of the two. ``"min"`` is
-   recommended for realistic pedestrian modeling — the buffer prevents
-   absurd long detours for very short trips, and the ratio prevents
-   proportionally sensible detours from being clipped on long trips.
+   alone, ``"min"`` uses the tighter of the two, and ``"power"``
+   sets the allowed *excess* to a sub-linear power of the shortest
+   cost: ``budget = d + gamma * d^alpha``. In ``"power"`` mode the
+   *relative* detour tolerance declines smoothly with trip length
+   while the absolute slack keeps growing — the shape observed in GPS
+   route-choice data, where short trips tolerate large percentage
+   detours and long trips only small ones. ``flow_detour_ratio`` and
+   ``flow_detour_buffer`` are inert in ``"power"`` mode.
+
+.. py:data:: flow_detour_power_gamma
+
+   :Type: ``float``
+   :Default: ``3.5``
+
+   Coefficient of the ``"power"`` detour envelope (units:
+   meters\ :sup:`1-alpha`). With the defaults (``gamma=3.5``,
+   ``alpha=0.55``) the allowed excess is ~44 m at a 100 m trip
+   (ratio 1.44), ~160 m at 1 km (1.16), and ~550 m at 10 km (1.055).
+   Both parameters are directly estimable from observed routes by
+   regressing log(route length − shortest length) on log(shortest
+   length); the defaults are plausible placeholders, not calibrated
+   values.
+
+.. py:data:: flow_detour_power_alpha
+
+   :Type: ``float``
+   :Default: ``0.55``
+
+   Exponent of the ``"power"`` detour envelope, in ``[0, 1]``.
+   ``1`` reproduces ratio-like behavior (excess grows linearly with
+   trip length), ``0`` reproduces buffer-like behavior (constant
+   excess); intermediate values interpolate.
 
 
 Flow — decay and trip-generation elasticity
@@ -761,12 +789,32 @@ destinations.
 
 .. py:data:: flow_route_enumeration_logistic_midpoint
 
-   :Type: ``float``
-   :Default: ``0.0``
+   :Type: ``float`` or ``"auto"``
+   :Default: ``"auto"`` (a fixed ``150.0`` before v2.8.1)
 
    Midpoint for the logistic path-choice penalty (when
-   ``flow_path_detour_penalty = "logistic"``). In the same units as
-   detour distance.
+   ``flow_path_detour_penalty = "logistic"``): the *excess* path cost
+   (beyond the OD pair's shortest cost) at which a route's split
+   weight falls to 0.5. Steepness is auto-derived as
+   ``ln(99)/midpoint``, so the weight is 0.99 at zero excess and 0.01
+   at twice the midpoint. A number applies one global midpoint in
+   cost units. ``"auto"`` derives a per-OD midpoint as
+   ``flow_route_penalty_midpoint_fraction`` × that pair's allowed
+   excess (detour budget − shortest cost), making the weight profile
+   identical at every trip length: 0.99 at the shortest path, 0.5 at
+   the fraction point, and — with fraction 0.5 — 0.01 exactly at the
+   detour-budget edge, so the soft penalty fades out right where
+   admissibility ends, for any ``flow_detour_mode``.
+
+.. py:data:: flow_route_penalty_midpoint_fraction
+
+   :Type: ``float``
+   :Default: ``0.5``
+
+   The per-OD midpoint fraction (kappa) used when
+   ``flow_route_enumeration_logistic_midpoint = "auto"``. Smaller
+   values concentrate volume more sharply on near-shortest routes;
+   larger values spread it further into the detour envelope.
 
 
 Flow — origin, destination, and directional weighting
@@ -1023,6 +1071,159 @@ Flow — output and tracking options
    When True, ``RunFlow()`` also computes per-node flow (in addition to
    per-edge). Adds a small overhead but produces the node-flow output
    file that many downstream visualizations expect.
+
+
+Facility allocation
+-------------------
+
+These fields drive ``RunFacilityAllocation()`` — optimal siting of
+facilities among candidate locations. Demand = the origins layer,
+candidates = the destinations layer; ``search_radius`` is the service
+cutoff and travel is always evaluated towards the facility. Impedance
+settings (``network_weight_column``, ``elevation``, ``turns``,
+obstacles) apply exactly as in the other engines;
+``destination_weight_column`` is ignored by ``max_access`` and
+``min_facilities``, and supplies facility attractiveness in
+``max_patronage``. See :doc:`run_facility_allocation`.
+
+.. py:data:: fa_problem_type
+
+   :Type: ``Literal["max_access", "min_facilities", "max_patronage"]``
+   :Default: ``"max_access"``
+
+   ``"max_access"`` opens ``fa_new_facilities`` additional facilities
+   to maximize total demand-weighted access to the nearest open
+   facility (decay per ``flow_decay`` / ``flow_decay_curve`` /
+   ``gravity_beta``, mirroring the flow engines'
+   ``flow_decay_method="closest"`` convention; with
+   ``flow_decay=False`` the objective is covered demand). Equivalent
+   to ArcGIS's *Maximize Attendance*. ``"min_facilities"`` opens as
+   few facilities as possible while covering every coverable demand
+   point — the facility count is the output and
+   ``fa_new_facilities`` is ignored. Equivalent to ArcGIS's *Maximize
+   Coverage + Minimize Facilities*. ``"max_patronage"`` maximizes
+   total trips generated under the gravity-cap trip-generation model
+   (demand i generates ``w_i × min(1, Σ g_ij / flow_gravity_cap)``
+   trips with ``g_ij = dest_weight_j × decay(d_ij)``; NUMERIC cap
+   required), with a Huff split reporting per-facility patronage and
+   cannibalization — roughly ArcGIS's *Maximize Market Share*; greedy
+   solver only. Facility attractiveness comes from
+   ``destination_weight_column`` — the same role destination weights
+   play in ``RunFlow()``'s Huff model (floor area, seats, collection
+   size; hypothesized values for proposed sites; unit values when the
+   column is unset).
+
+.. py:data:: fa_new_facilities
+
+   :Type: ``int``
+   :Default: ``0``
+
+   How many facilities to ADD beyond the existing (pre-existing) ones
+   in ``max_access`` / ``max_patronage`` runs. The default ``0`` is an
+   **evaluation run**: no siting — demand is allocated to the existing
+   facilities as they stand, yielding baseline access or patronage of
+   the existing configuration (the natural "before" for any siting
+   scenario). Ignored by ``min_facilities``.
+
+.. py:data:: fa_existing_facilities_column
+
+   :Type: ``str | None``
+   :Default: ``None``
+
+   Name of a column on the CANDIDATES (destinations) layer whose
+   truthy values (1 / TRUE / yes) mark facilities that already exist.
+   Existing facilities are always kept open: they anchor the baseline
+   and the optimizer sites new facilities around them. Leave ``None``
+   for a greenfield run with no existing facilities.
+
+.. py:data:: fa_solver
+
+   :Type: ``Literal["greedy", "exact"]``
+   :Default: ``"greedy"``
+
+   ``"greedy"`` is the deterministic marginal-gain solver —
+   near-optimal ((1 − 1/e) guarantee for ``max_access``), scales to
+   any size, and yields the ``rank`` pick-order output.
+   ``"exact"`` solves the MILP optimally via ``scipy.optimize.milp``
+   (HiGHS); when the problem is oversized (> 3M demand-candidate
+   pairs), scipy is too old, or the solver fails/times out, the run
+   falls back to greedy with a logged warning and records the
+   fallback in the summary output.
+
+
+Detours (RunDetours)
+--------------------
+
+.. py:data:: detour_mode
+
+   :Type: ``one of "audit" | "od"``
+   :Default: ``"audit"``
+
+   ``"audit"`` pairs every network node (plus segment midpoints) with
+   every other within the radius — a wholesale permeability audit with
+   no input files. ``"od"`` evaluates origins_file × destinations_file
+   pairs instead.
+
+.. py:data:: detour_pair_radius
+
+   :Type: ``float``
+   :Default: ``150``
+
+   Maximum straight-line separation (network CRS units) for a pair to
+   be considered at all.
+
+.. py:data:: detour_circuity_threshold
+
+   :Type: ``float``
+   :Default: ``3.0``
+
+   A pair is flagged when network distance exceeds this multiple of the
+   straight-line distance.
+
+.. py:data:: detour_network_cutoff
+
+   :Type: ``float``
+   :Default: ``25``
+
+   Network searches stop at this multiple of a pair's straight-line
+   distance; pairs not reached by then are reported ``unreachable``.
+
+.. py:data:: detour_include_midpoints
+
+   :Type: ``bool``
+   :Default: ``True``
+
+   Audit mode: include the midpoint of every segment as a candidate
+   point, so mid-block connection gaps on long blocks are detected.
+
+.. py:data:: detour_output_all_pairs
+
+   :Type: ``bool``
+   :Default: ``False``
+
+   True writes every candidate pair with its circuity (useful for
+   mapping the full circuity distribution); False writes flagged pairs
+   only.
+
+.. py:data:: flow_detour_scan
+
+   :Type: ``bool``
+   :Default: ``False``
+
+   During a k_alternatives ``RunFlow()``, scan every enumerated route
+   for within-route detours (along-route separation >
+   ``detour_circuity_threshold`` × straight-line, within
+   ``detour_pair_radius``) and write the deduped, flow-weighted pair
+   lines to ``<name>_detour_scan.*`` in the flow output folder. See
+   :doc:`run_detours`.
+
+.. py:data:: detour_study_area_file
+
+   :Type: ``str | None``
+   :Default: ``None``
+
+   Optional polygon file; audit-mode candidate points are clipped to
+   it.
 
 
 Batch composite output

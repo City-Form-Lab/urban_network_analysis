@@ -194,6 +194,9 @@ transit-bound foot traffic, not all pedestrian activity.
    una.settings.flow_decay_method   = "gravity_cap"
    una.settings.flow_gravity_cap    = 5000.0
    una.settings.flow_detour_ratio   = 1.2
+   # Pin the pre-v2.8.1 logistic midpoint so the published volumes are
+   # reproducible on any version (the default is now "auto").
+   una.settings.flow_route_enumeration_logistic_midpoint = 150
    una.settings.flow_origin_weights      = True
    una.settings.flow_destination_weights = True
 

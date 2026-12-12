@@ -35,7 +35,8 @@ class UNA:
     # Extend these sets (and the Literal in Settings.batch_composite_result_column)
     # when adding new metrics.
     _COMPOSITE_PER_ORIGIN_METRICS = {"reach", "gravity_exponential",
-                                      "gravity_logistic", "knn_access"}
+                                      "gravity_logistic", "knn_access",
+                                      "fa_access", "fa_covered"}
     _COMPOSITE_PER_EDGE_METRICS   = {"edge_flow"}
     _COMPOSITE_PER_NODE_METRICS   = {"node_flow"}
 
@@ -116,9 +117,10 @@ class UNA:
             pairing_file: optional path to a .csv / .tsv / .json batch file
         """
         analysis = analysis.lower().strip()
-        if analysis not in ('accessibility', 'flow'):
+        if analysis not in ('accessibility', 'flow', 'facility_allocation'):
             raise ValueError(
-                f"Unknown analysis '{analysis}'. Use 'accessibility' or 'flow'."
+                f"Unknown analysis '{analysis}'. Use 'accessibility', "
+                f"'flow', or 'facility_allocation'."
             )
 
         # Script-level fallback: an output_folder configured on the UNA
@@ -181,10 +183,13 @@ class UNA:
 
             if analysis == 'flow':
                 self.RunFlow()
-                engine = self.flow 
+                engine = self.flow
+            elif analysis == 'facility_allocation':
+                self.RunFacilityAllocation()
+                engine = self.facility_allocation
             else:
                 self.RunAccessibility()
-                engine = self.accessibility 
+                engine = self.accessibility
 
             self._capture_batch_row(s, engine)
 
@@ -516,6 +521,111 @@ class UNA:
         self.flow.ExportFlowResult(
             settings      = self.settings,
             folder_prefix = "flow_",
+            file_name     = self.settings.output_file_name,
+        )
+
+        # Route-chain detour scan (k_alternatives only).
+        if self.settings.flow_detour_scan:
+            if self.settings.flow_engine != "k_alternatives":
+                self.topology.logger.log(
+                    "Detours",
+                    "WARNING: flow_detour_scan requires "
+                    "flow_engine='k_alternatives' (the aggregate engine "
+                    "enumerates no discrete routes) — scan skipped.", v=1)
+            else:
+                from .Tools.Detours import Detours
+                from .Engines.Base import write_gdf_outputs
+                self.detour_scan = Detours(self.topology).ScanRoutes(
+                    self.settings, self.flow._route_records)
+                write_gdf_outputs(
+                    self.detour_scan, self.settings,
+                    self.flow.last_output_folder,
+                    (self.settings.output_file_name or "flow") + "_detour_scan",
+                    self.topology.logger, "Detours", desc="route-detour-scan")
+
+    def RunDetours(self) -> None:
+        """Find point pairs whose network route far exceeds the straight line.
+
+        detour_mode="od": evaluates origins_file x destinations_file
+        pairs within settings.detour_pair_radius (straight-line).
+        detour_mode="audit" (default): network-permeability audit over
+        all network nodes (plus segment midpoints by default),
+        optionally clipped to settings.detour_study_area_file; the
+        origins/destinations files are ignored.
+
+        A pair is flagged when network distance exceeds
+        detour_circuity_threshold x straight-line distance; searches
+        stop at detour_network_cutoff x straight-line (beyond that the
+        pair is reported unreachable). Network distances use GEOMETRIC
+        length regardless of network_weight_column.
+
+        Output: detours.* — one straight LineString per (flagged) pair
+        with o_id, d_id, euclid_d, network_d, circuity, flagged,
+        unreachable (+ o_weight / d_weight / criticality in O-D mode).
+        """
+        self.settings.Validation()
+
+        od_mode = str(self.settings.detour_mode).strip().lower() == "od"
+        if od_mode:
+            for f in ("origins_file", "destinations_file"):
+                if not (getattr(self.settings, f) or '').strip():
+                    raise ValueError(
+                        f"detour_mode='od' requires {f} to be set "
+                        f"(use detour_mode='audit' for the no-input "
+                        f"network audit).")
+
+        self.topology.AddNetwork(self.settings)
+        if od_mode:
+            self.topology.AddOrigins(self.settings)
+            self.topology.AddDestinations(self.settings)
+
+        from .Tools.Detours import Detours
+        self.detours = Detours(self.topology)
+        self.detours.Compute(self.settings)
+
+        if self.settings.output_folder is None:
+            self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
+
+        file_name = self.settings.output_file_name
+        if not file_name or file_name == "Results":
+            file_name = "detours"
+        self.detours.Export(self.settings, folder_prefix="detours_",
+                            file_name=file_name)
+
+    def RunFacilityAllocation(self) -> None:
+        """Optimal facility siting among candidate locations.
+
+        Demand = origins layer (origin_weight_column), candidates =
+        destinations layer, existing facilities marked by a truthy
+        value in settings.fa_existing_facilities_column. search_radius is the
+        service cutoff; travel is evaluated towards the facility.
+        See settings fa_problem_type / fa_new_facilities / fa_solver.
+
+        Outputs: <name>_facilities.* (selection columns joined on the
+        candidates layer), <name>_demand.* (allocation columns joined
+        on the origins layer), <name>_summary.json.
+        """
+        self.settings.Validation()
+
+        self.topology.AddNetwork(self.settings)
+        self.topology.AddOrigins(self.settings)
+        self.topology.AddDestinations(self.settings)
+
+        # Obstacles raise traversal costs for this engine exactly as
+        # they do for flow/accessibility. Observers are flow-only.
+        if (self.settings.obstacle_points_file or '').strip():
+            self.topology.AddObstacles(self.settings)
+
+        from .Engines.FacilityAllocation import FacilityAllocation
+        self.facility_allocation = FacilityAllocation(self.topology)
+        self.facility_allocation.Centrality(self.settings)
+
+        if self.settings.output_folder is None:
+            self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
+
+        self.facility_allocation.ExportFacilityAllocationResults(
+            settings      = self.settings,
+            folder_prefix = "facility_allocation_",
             file_name     = self.settings.output_file_name,
         )
 

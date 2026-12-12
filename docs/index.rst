@@ -44,6 +44,8 @@ These docs cover UNA version |release|.
    user_guide/run_accessibility
    user_guide/run_flow
    user_guide/run_odm
+   user_guide/run_facility_allocation
+   user_guide/run_detours
    user_guide/run_batch
    user_guide/observers_obstacles
    user_guide/impedance_models
@@ -56,6 +58,7 @@ These docs cover UNA version |release|.
    tutorials/tutorial_2_accessibility
    tutorials/tutorial_3_flow
    tutorials/tutorial_4_design_impact
+   tutorials/tutorial_5_facility_allocation
 
 .. toctree::
    :maxdepth: 2
@@ -88,12 +91,19 @@ These docs cover UNA version |release|.
 Citing UNA
 ----------
 
-If you use UNA in academic work, please cite our recent paper in the
-*Journal of Transport Geography*:
+.. image:: https://zenodo.org/badge/DOI/10.5281/zenodo.23120398.svg
+   :target: https://doi.org/10.5281/zenodo.23120398
+   :alt: DOI
 
-    Sevtsuk, A. (2025). Urban Network Analysis for pedestrian and bicycle
-    modeling. *Journal of Transport Geography*.
-    https://www.sciencedirect.com/science/article/pii/S0966692325000213
+If you use UNA, please cite the package:
+
+    Sevtsuk, A., & Kalvo, R. (2026). *urban_network_analysis: the UNA
+    Python package* [Computer software]. Zenodo.
+    https://doi.org/10.5281/zenodo.23120398
+
+This DOI covers all versions and always resolves to the latest
+release; each release also carries its own version DOI on Zenodo —
+cite that one when exact reproducibility matters.
 
 
 Contact & Contributions
@@ -101,6 +111,7 @@ Contact & Contributions
 
 The package is maintained by **Andres Sevtsuk** and **Raul Kalvo** at the
 MIT City Form Lab. Bug reports, feature requests, and contributions are welcome
-via the project's GitHub repository (link forthcoming). For questions about
+via the project's `GitHub repository
+<https://github.com/City-Form-Lab/urban_network_analysis>`_. For questions about
 academic collaboration or teaching engagements, contact Prof. Sevtsuk at
 ``asevtsuk@mit.edu``.

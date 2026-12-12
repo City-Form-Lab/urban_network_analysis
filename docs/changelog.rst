@@ -14,8 +14,6 @@ This page will track changes in future UNA releases.
   engines and can be set per row of a pairing table. Existing modes are
   unchanged.
 
-.. rubric:: v2.6.1
-
 - **Network edge UID column in flow output.** The ``network_uid_column``
   setting lets you carry a unique-identifier column from your input
   network through to the flow output files. Set
@@ -23,6 +21,123 @@ This page will track changes in future UNA releases.
   is called) and the flow GeoJSON / feather / CSV will include that
   column alongside ``edge_id`` and ``flow``, so results can be joined
   back to the source network without relying on positional edge order.
+
+.. rubric:: v2.9.0
+
+- **Detours tool.** New ``RunDetours()`` finds point pairs whose
+  shortest network route far exceeds the straight line between them
+  and writes one straight LineString per flagged pair — candidate
+  crosswalks, through-block links, and other connectivity gaps. Two
+  modes: ``detour_mode="audit"`` (default) pairs every network node
+  and segment midpoint within ``detour_pair_radius`` with no input
+  files needed; ``detour_mode="od"`` evaluates origins × destinations
+  pairs and adds ``o_weight`` / ``d_weight`` / ``criticality``
+  columns for ranking. Pairs unreachable within
+  ``detour_network_cutoff`` × straight-line are reported as such.
+  Network distances use geometric length regardless of
+  ``network_weight_column``. See :doc:`user_guide/run_detours`.
+- **Route-chain detour scan.** ``flow_detour_scan = True`` on a
+  k_alternatives flow run scans every enumerated route (all ranks)
+  for point pairs far apart along the walk but close in space, then
+  VERIFIES each candidate against the network's true shortest
+  distance — a pair is reported only when the network itself offers
+  no connection better than the threshold. One line per unique pair
+  with ``euclid_d`` / ``network_d`` / ``max_circuity`` /
+  ``mean_circuity`` / ``n_routes`` / ``n_od_pairs`` /
+  ``total_flow`` (the headline ranking column: predicted trips
+  affected). The routes export gains a ``route_flow`` column (each
+  route's assigned flow volume).
+- **Network cost floor hardened.** The NaN/non-positive fallback for
+  custom ``network_weight_column`` values now floors at 0.01 network
+  units, so degenerate zero-length geometries can no longer
+  re-introduce zero traversal costs.
+
+.. rubric:: v2.8.1
+
+- **Per-OD logistic midpoint is now the default.**
+  ``flow_route_enumeration_logistic_midpoint`` defaults to ``"auto"``
+  (was ``150.0``): the logistic path penalty now scales to each OD
+  pair's own detour budget regardless of ``flow_detour_mode``, instead
+  of using one absolute midpoint in meters. Default logistic flow
+  results change accordingly; set the midpoint to a number (e.g.
+  ``150``) to reproduce pre-2.8.1 behavior. Tutorials 3 and 4 pin the
+  legacy value explicitly so their published figures remain exact.
+
+.. rubric:: v2.8.0
+
+- **Power-law detour envelopes.** New ``flow_detour_mode = "power"``
+  sets each OD pair's allowed detour *excess* to
+  ``gamma * d^alpha`` of its shortest cost ``d``
+  (``flow_detour_power_gamma``, ``flow_detour_power_alpha``), so the
+  relative detour tolerance declines with trip length as observed in
+  GPS route-choice data. Opt-in; ``"ratio"`` remains the default.
+- **Per-OD logistic path-penalty midpoint.**
+  ``flow_route_enumeration_logistic_midpoint`` now also accepts
+  ``"auto"``: the midpoint becomes
+  ``flow_route_penalty_midpoint_fraction`` × each pair's allowed
+  excess, giving the same relative weight profile at every trip
+  length (with fraction 0.5, split weight reaches 0.01 exactly at
+  the detour-budget edge). Opt-in; the numeric global midpoint
+  remains the default.
+- **aggregate_flow logistic parity fix.** The aggregate engine's
+  logistic path penalty was missing the midpoint shift and was
+  therefore much sharper than k_alternatives' for the same midpoint
+  (relative weight ~2 % at the midpoint instead of the documented
+  50 %). It now matches the documented convention and the
+  k_alternatives implementation: weight 0.99 at zero excess, 0.5 at
+  the midpoint, 0.01 at twice the midpoint. Logistic-penalty
+  aggregate results change accordingly (flow spreads somewhat
+  farther into the envelope); exponential and equal penalties are
+  unaffected.
+
+.. rubric:: v2.7.2
+
+- **aggregate_flow: exact shortest-path envelopes fixed.** With
+  ``flow_detour_ratio = 1.0`` the admissibility budget equaled the
+  shortest cost exactly, and floating-point noise (~1e-10) excluded
+  some true shortest-path arcs — fragmenting the path. The detour
+  cutoff now carries a micrometer-scale float-safety margin; at
+  ratio 1.0 the aggregate engine reproduces the k_alternatives
+  shortest-path flows exactly. Results at ratios > 1 are unchanged
+  (the margin is far below the network's cost precision).
+
+.. rubric:: v2.7.1
+
+- **Facility Allocation output columns renamed** to the familiar UNA
+  metric names: in ``max_access`` and ``min_facilities`` runs the
+  per-facility columns are now ``reach`` (was ``demand_served``) and
+  ``gravity`` (was ``access_captured``) — they are exactly these
+  metrics summarized at the facility, matching the Rhino toolbox's
+  Closest Facility tool. ``max_patronage`` outputs keep
+  ``demand_served`` (Huff-split pool, not a Reach) and ``patronage``.
+
+.. rubric:: v2.7.0
+
+- **Facility Allocation engine.** New ``RunFacilityAllocation()``
+  finds optimal locations for new facilities among candidate sites —
+  UNA's take on location-allocation. Two problem types:
+  ``max_access`` (place *p* facilities to maximize demand-weighted
+  access to the nearest open facility; ArcGIS's *Maximize
+  Attendance*) and ``min_facilities`` (fewest facilities covering all
+  coverable demand; ArcGIS's *Maximize Coverage + Minimize
+  Facilities*). Pre-existing facilities are pinned open via a column
+  on the candidates layer (``fa_existing_facilities_column``). Deterministic
+  greedy solver (near-optimal, any scale) or exact MILP
+  (``fa_solver="exact"``, scipy/HiGHS, with automatic greedy
+  fallback). Full impedance support: custom edge costs, elevation,
+  turns, obstacles; ``search_radius`` acts as the service cutoff and
+  unservable demand is warned about and reported. Outputs join onto
+  the candidates and demand layers plus a JSON summary, and the
+  selected facilities chain directly into ``RunFlow()`` as a
+  destinations layer. A third problem type, ``max_patronage``,
+  maximizes total trips generated under the gravity-cap
+  trip-generation model with Huff-split per-facility patronage
+  (candidate attractiveness via ``destination_weight_column``, as in
+  ``RunFlow()``'s Huff model) — roughly
+  ArcGIS's *Maximize Market Share*. Batch support:
+  ``RunBatch("facility_allocation", pairing_file=...)`` with
+  composite output on ``fa_access`` / ``fa_covered``.
+  See :doc:`user_guide/run_facility_allocation`.
 
 .. rubric:: v2.6.0
 
