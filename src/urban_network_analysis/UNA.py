@@ -586,6 +586,39 @@ class UNA:
         self.detours.Export(self.settings, folder_prefix="detours_",
                             file_name=file_name)
 
+    def RunClusters(self) -> None:
+        """Network single-linkage clustering of the origins layer.
+
+        A point joins a cluster when it is within
+        settings.cluster_radius NETWORK distance (geometric length) of
+        at least one other member; a cluster is kept when it has at
+        least cluster_min_points members AND (when cluster_min_weight
+        > 0) at least that sum of origin weights.
+
+        Outputs: <name>_points.* (input points with cluster_id, -1 for
+        non-members, plus cluster_size / cluster_weight) and
+        <name>_clusters.* (one row per cluster with n_points,
+        weight_sum, n_edges, extent_length and the dissolved
+        member-edge network extent as geometry).
+        """
+        self.settings.Validation()
+
+        self.topology.AddNetwork(self.settings)
+        self.topology.AddOrigins(self.settings)
+
+        from .Tools.Clusters import Clusters
+        self.clusters = Clusters(self.topology)
+        self.clusters.Compute(self.settings)
+
+        if self.settings.output_folder is None:
+            self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
+
+        file_name = self.settings.output_file_name
+        if not file_name or file_name == "Results":
+            file_name = "clusters"
+        self.clusters.Export(self.settings, folder_prefix="clusters_",
+                             file_name=file_name)
+
     def RunFacilityAllocation(self) -> None:
         """Optimal facility siting among candidate locations.
 

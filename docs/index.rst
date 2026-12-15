@@ -46,6 +46,7 @@ These docs cover UNA version |release|.
    user_guide/run_odm
    user_guide/run_facility_allocation
    user_guide/run_detours
+   user_guide/run_clusters
    user_guide/run_batch
    user_guide/observers_obstacles
    user_guide/impedance_models
