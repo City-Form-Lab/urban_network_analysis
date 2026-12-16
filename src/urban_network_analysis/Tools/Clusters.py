@@ -84,6 +84,22 @@ class Clusters:
         net = self.topology.network
         ap = self.topology.origins
         self._crs = getattr(net.geometry, "crs", None)
+        try:
+            if self._crs is not None and self._crs.is_geographic:
+                self.logger.log("Clusters",
+                                "WARNING: the network CRS is GEOGRAPHIC "
+                                "(degrees) — cluster_radius would be "
+                                "interpreted in degrees. Reproject the "
+                                "network and points to a projected CRS "
+                                "(meters/feet) first.", v=1)
+            else:
+                unit = self._crs.axis_info[0].unit_name if self._crs else "unknown"
+                self.logger.log("Clusters",
+                                f"Network CRS linear unit: {unit} "
+                                f"(cluster_radius and extent_length are in "
+                                f"these units).", v=1)
+        except Exception:
+            pass
 
         R = float(settings.cluster_radius)
         MINP = int(settings.cluster_min_points)
