@@ -3,7 +3,7 @@ Changelog
 
 This page will track changes in future UNA releases.
 
-.. rubric:: Unreleased (feature branch: clusters-tool)
+.. rubric:: v2.10.0
 
 - **Clusters tool.** New ``RunClusters()`` finds point clusters along
   the network (single-linkage under network distance): a point joins
