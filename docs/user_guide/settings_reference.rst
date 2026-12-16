@@ -1087,6 +1087,35 @@ obstacles) apply exactly as in the other engines;
    fallback in the summary output.
 
 
+Clusters (RunClusters)
+----------------------
+
+.. py:data:: cluster_radius
+
+   :Type: ``float``
+   :Default: ``100``
+
+   Maximum network distance (geometric length, network CRS units)
+   from each member to at least one other member of the same cluster.
+
+.. py:data:: cluster_min_points
+
+   :Type: ``int``
+   :Default: ``10``
+
+   Minimum number of points per cluster (the Rhino toolbox's
+   MinClusterSize).
+
+.. py:data:: cluster_min_weight
+
+   :Type: ``float``
+   :Default: ``0``
+
+   Minimum sum of member weights (``origin_weight_column``) per
+   cluster; 0 disables the criterion. Combined with
+   ``cluster_min_points`` as AND — both must hold.
+
+
 Detours (RunDetours)
 --------------------
 

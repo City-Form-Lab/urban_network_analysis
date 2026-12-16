@@ -3,6 +3,19 @@ Changelog
 
 This page will track changes in future UNA releases.
 
+.. rubric:: Unreleased (feature branch: clusters-tool)
+
+- **Clusters tool.** New ``RunClusters()`` finds point clusters along
+  the network (single-linkage under network distance): a point joins
+  a cluster when within ``cluster_radius`` network distance of
+  another member; clusters are kept when they satisfy BOTH
+  ``cluster_min_points`` and (when set) ``cluster_min_weight`` — the
+  weight criterion is new relative to the Rhino toolbox's Clusters
+  tool. Outputs the labeled points (``cluster_id``, -1 for
+  non-members) and one row per cluster with its member-edge network
+  extent as geometry (the streets the cluster occupies, not a convex
+  hull). See :doc:`user_guide/run_clusters`.
+
 .. rubric:: v2.9.0
 
 - **Detours tool.** New ``RunDetours()`` finds point pairs whose

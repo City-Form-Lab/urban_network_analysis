@@ -392,6 +392,19 @@ class Settings:
     # demand suffers them (total_flow is the headline column).
     flow_detour_scan: bool = False
 
+    ##——— CLUSTERS (Tool: Clusters, via RunClusters) ———
+    # Network single-linkage clustering of the ORIGINS layer: a point
+    # joins a cluster when it is within cluster_radius NETWORK distance
+    # (geometric length, regardless of network_weight_column) of at
+    # least one other member. A cluster is kept when it satisfies BOTH
+    # active criteria: at least cluster_min_points members AND, when
+    # cluster_min_weight > 0, at least that sum of point weights
+    # (origin_weight_column). Unrelated to Topology.BuildClusters,
+    # which is an internal thread-partitioning device.
+    cluster_radius: float = 100.0      # max network distance to the nearest other member
+    cluster_min_points: int = 10       # min number of points per cluster (Rhino MinClusterSize)
+    cluster_min_weight: float = 0.0    # min SUM of member weights; 0 = criterion off
+
     ##——— BATCH COMPOSITE OUTPUT (Tool: BatchCompositor) ———
     # When RunBatch runs several rows against a shared origins layer, these
     # settings ask UNA to also assemble a single joint output file with one
@@ -715,6 +728,17 @@ class Settings:
                 f"(0 = evaluate the existing facilities only); "
                 f"got {self.fa_new_facilities}."
             )
+
+        # Clusters tool.
+        if float(self.cluster_radius) <= 0.0:
+            errors.append(
+                f"cluster_radius must be > 0, got {self.cluster_radius}")
+        if int(self.cluster_min_points) < 1:
+            errors.append(
+                f"cluster_min_points must be >= 1, got {self.cluster_min_points}")
+        if float(self.cluster_min_weight) < 0.0:
+            errors.append(
+                f"cluster_min_weight must be >= 0, got {self.cluster_min_weight}")
 
         # Detours tool.
         if float(self.detour_pair_radius) <= 0.0:
