@@ -56,6 +56,17 @@ Notes
 
 * Distances are measured in **geometric length** regardless of
   ``network_weight_column`` — clustering is a spatial notion.
+* **Use a projected CRS.** ``cluster_radius`` is in the network's CRS
+  units; on a geographic CRS (longitude/latitude degrees) the radius
+  would be interpreted in degrees, so the tool logs a warning and the
+  inputs should be reprojected to a projected CRS (meters or feet)
+  first. The run log reports the CRS linear unit.
+* **NaN weights** in ``origin_weight_column`` do not fail the run: a
+  NaN-weight point still counts toward ``cluster_min_points`` but
+  contributes zero toward ``cluster_min_weight`` and toward the
+  cluster's reported ``weight_sum`` (the point loader warns about NaN
+  weights when the layer is built). Fill or drop NaNs beforehand if
+  they should count.
 * Rhino-toolbox users: ``Cluster Radius`` → ``cluster_radius``,
   ``MinClusterSize`` → ``cluster_min_points``; the ``SaveWeight`` and
   ``GroupAndCopy`` options are subsumed by the always-on outputs. The
