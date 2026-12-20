@@ -249,6 +249,20 @@ Search radius and nearest-destination filtering
    accessibility, 400–1500 m is typical; for bicycle analyses, 3000–5000 m
    is more appropriate.
 
+.. py:data:: snap_distance_cutoff
+
+   :Type: ``float``
+   :Default: ``250``
+
+   Maximum straight-line distance (network CRS units) a point may lie
+   from the network to be snapped. Points farther than this are
+   **dropped with a logged warning** listing the worst offenders —
+   far snaps usually mean stray geocodes or points outside a clipped
+   network, and silently attaching them distorts results. Applies to
+   origins, destinations, observers and obstacles. Set ``0`` to snap
+   everything (pre-v2.11 behavior). Every layer load also logs its
+   snap-distance distribution (median / p95 / max).
+
 .. py:data:: use_nearest_destination
 
    :Type: ``bool``

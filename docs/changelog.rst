@@ -17,6 +17,15 @@ This page will track changes in future UNA releases.
   formerly self-allocated trips are redistributed to real
   destinations. Identity is by file path; separate files with
   identical content remain distinct layers.
+- **Snap distance cutoff.** Points farther than
+  ``snap_distance_cutoff`` (default 250 network units) from the
+  network are dropped with a logged warning instead of silently
+  snapping to the nearest edge — guarding against stray geocodes and
+  points outside clipped networks. Applies to origins, destinations,
+  observers and obstacles; every layer load now logs its
+  snap-distance distribution. Set 0 for the old snap-everything
+  behavior. RESULTS CHANGE for layers that previously contained
+  far-away points.
 
 .. rubric:: v2.10.1
 

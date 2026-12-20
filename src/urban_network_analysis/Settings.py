@@ -68,6 +68,13 @@ class Settings:
 
     default_cost: float = 1.0
 
+    # Points snapping farther than this from the network (straight-line,
+    # network CRS units) are DROPPED with a logged warning — far snaps
+    # usually mean stray geocodes or points outside a clipped network,
+    # and silently attaching them distorts results. 0 disables the
+    # cutoff (snap everything, pre-v2.11 behavior).
+    snap_distance_cutoff: float = 250.0
+
     use_nearest_destination: bool = False  # Define if only a single nearest destination should be used for each origin, default=false
     search_radius: float = 1500.0
 
@@ -728,6 +735,11 @@ class Settings:
                 f"(0 = evaluate the existing facilities only); "
                 f"got {self.fa_new_facilities}."
             )
+
+        if float(self.snap_distance_cutoff) < 0.0:
+            errors.append(
+                f"snap_distance_cutoff must be >= 0 (0 = disabled), got "
+                f"{self.snap_distance_cutoff}")
 
         # Clusters tool.
         if float(self.cluster_radius) <= 0.0:
