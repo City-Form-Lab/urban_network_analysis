@@ -55,6 +55,7 @@ class Topology:
     network : Network = None
 
     origins : AccessPoints = None
+    same_origins_destinations : bool = False
     destinations : AccessPoints = None
 
     # v2.4.4 — new point object types.
@@ -227,6 +228,18 @@ class Topology:
         if not os.path.isfile(source_file):
             raise FileNotFoundError(f"Destinations file not found: {source_file}")
         self.destinations = self.BuildAccessPoints(source_file, cost_attribute, default_cost, uid_attribute, label="Destinations")
+        # Self-pair detection: when origins and destinations come from
+        # the SAME file, origin row i and destination row i are the
+        # same physical point. Engines use this to exclude self-trips
+        # and self-access unconditionally.
+        self.same_origins_destinations = (
+            str(settings.destinations_file or "").strip()
+            == str(settings.origins_file or "").strip())
+        if self.same_origins_destinations:
+            self.logger.log("Destinations added",
+                            "Origins and destinations are the SAME layer — "
+                            "self-pairs (each point to itself) are excluded "
+                            "from all flow and accessibility results.", v=1)
         # Fresh destinations invalidate previously built clusters (see
         # AddOrigins) — force a rebuild on the next clustered run.
         self.has_clusters = False

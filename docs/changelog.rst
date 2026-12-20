@@ -3,6 +3,21 @@ Changelog
 
 This page will track changes in future UNA releases.
 
+.. rubric:: v2.11.0
+
+- **Self-pairs are now always excluded.** When origins and
+  destinations come from the same file, a point is never its own
+  destination — in both flow engines (no self-trips in Huff splits,
+  gravity sums, caps, or nearest-destination selection) and in all
+  accessibility engines (Reach / Gravity / KNN count the other
+  points only). Previously a point's strongest Huff destination was
+  itself at distance 0, and ``use_nearest_destination`` with a shared
+  layer sent 100% of trips nowhere. RESULTS CHANGE for every
+  same-layer run (e.g. home-to-home trip types): flows increase as
+  formerly self-allocated trips are redistributed to real
+  destinations. Identity is by file path; separate files with
+  identical content remain distinct layers.
+
 .. rubric:: v2.10.1
 
 - **Decimal settings no longer truncated in pairing tables.** Six

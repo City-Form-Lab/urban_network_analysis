@@ -1044,6 +1044,7 @@ class AggregateFlow(Base):
 
         # Trip-generation params.
         radius            = float(ns["search_radius"])
+        same_od           = bool(getattr(self.topology, "same_origins_destinations", False))
         gravity_beta      = float(ns["beta"])
         use_nearest       = bool(ns["closest_dest"])
         decay_on          = bool(ns["decay"])
@@ -1126,6 +1127,10 @@ class AggregateFlow(Base):
                     )
 
                     d_shortest_arr = d_o[dest_node_ids]
+                    if same_od and o_pos < d_shortest_arr.shape[0]:
+                        # same O/D layer: a point never serves itself
+                        d_shortest_arr = d_shortest_arr.copy()
+                        d_shortest_arr[o_pos] = np.inf
 
                     trip_vols = _compute_trip_volumes(
                         o_weight, dest_weights, d_shortest_arr,
@@ -1370,6 +1375,7 @@ class AggregateFlow(Base):
         power_alpha    = float(ns["power_alpha"])
 
         radius            = float(ns["search_radius"])
+        same_od           = bool(getattr(self.topology, "same_origins_destinations", False))
         gravity_beta      = float(ns["beta"])
         use_nearest       = bool(ns["closest_dest"])
         decay_on          = bool(ns["decay"])
@@ -1433,6 +1439,9 @@ class AggregateFlow(Base):
                     )
 
                     d_shortest_arr = d_o[d_states]
+                    if same_od and o_pos < d_shortest_arr.shape[0]:
+                        d_shortest_arr = d_shortest_arr.copy()
+                        d_shortest_arr[o_pos] = np.inf
 
                     trip_vols = _compute_trip_volumes(
                         o_weight, dest_weights, d_shortest_arr,

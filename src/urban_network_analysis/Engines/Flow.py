@@ -1411,6 +1411,10 @@ class Flow(Base):
 
         # ----- eligible destinations within search_radius -------------
         d_node_ids_full = dest_filter_arr
+        if getattr(self.topology, "same_origins_destinations", False) \
+                and o_pos < d_node_ids_full.shape[0]:
+            # same O/D layer: a point never serves itself
+            dist_from_o[d_node_ids_full[o_pos]] = np.inf
         eligible_mask = dist_from_o[d_node_ids_full] <= ns["search_radius"]
         d_node_ids = d_node_ids_full[eligible_mask].astype(np.int32, copy=False)
         if d_node_ids.size == 0:

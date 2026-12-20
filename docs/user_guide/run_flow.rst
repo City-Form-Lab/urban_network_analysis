@@ -330,6 +330,16 @@ Example — homes to bus stops in Cambridge
 
    una.RunFlow()
 
+.. note::
+
+   **Self-pairs are always excluded.** When ``origins_file`` and
+   ``destinations_file`` are the SAME file, each point is never its
+   own destination: it generates no self-trips, contributes nothing
+   to its own gravity or Huff denominator, and with
+   ``use_nearest_destination = True`` its nearest destination is the
+   nearest OTHER point. Two different files with identical content
+   are treated as different layers (identity = same file path).
+
 Produces per-edge foot-traffic estimates for every residential-to-transit
 trip in Cambridge, with the Huff destination-choice model splitting each
 building's trips across nearby stops in proportion to daily departures.
