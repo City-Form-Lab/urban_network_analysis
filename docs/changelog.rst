@@ -3,6 +3,17 @@ Changelog
 
 This page will track changes in future UNA releases.
 
+.. rubric:: v2.10.1
+
+- **Decimal settings no longer truncated in pairing tables.** Six
+  continuous settings were declared as integers
+  (``search_radius``, ``gravity_logistic_midpoint``,
+  ``gravity_plateau``, ``elevation_penalty``, ``turn_threshold``,
+  ``turn_penalty``), which made the batch CSV loader truncate decimal
+  values — e.g. the calibrated ``elevation_penalty = 3.8`` became 3
+  and ``turn_penalty = 34.4`` became 34. All six are now floats;
+  direct assignment in scripts was never affected.
+
 .. rubric:: v2.10.0
 
 - **Clusters tool.** New ``RunClusters()`` finds point clusters along

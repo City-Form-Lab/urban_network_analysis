@@ -69,15 +69,15 @@ class Settings:
     default_cost: float = 1.0
 
     use_nearest_destination: bool = False  # Define if only a single nearest destination should be used for each origin, default=false
-    search_radius: int = 1500
+    search_radius: float = 1500.0
 
     clasters: int = 1 # Define the number of clusters to use for parallel processing. If 1, no clustering is applied.
     cluster_parallel: bool = False  # If True, process clusters in parallel during centrality
     cluster_workers: int = 1       # Maximum cluster workers when parallel cluster processing is enabled
 
     gravity_beta: float = 0.001 # Distance decay rate (exponential decay's β; logistic auto-derived k = ln(99) / midpoint)
-    gravity_logistic_midpoint: int = 500
-    gravity_plateau: int = 0 # Optionally define a "flat" plateau network radius around each origin point, inside which no distance decay is applied.
+    gravity_logistic_midpoint: float = 500.0
+    gravity_plateau: float = 0.0 # Optionally define a "flat" plateau network radius around each origin point, inside which no distance decay is applied.
     gravity_decay_constant: float = math.log(99)  # standard logistic convention: ln(99)/midpoint puts the 1%/99% endpoints at d=±midpoint
 
 
@@ -87,11 +87,11 @@ class Settings:
     ##——— ADDITIONAL OPTIONAL IMPEDANCE FACTORS———
 
     elevation: bool = False  # Define if moving up in elevation should add additional incremental distance penalties
-    elevation_penalty: int = 4 # Define the numeric magnitude of the elevation penalty: how many distance units are added per each vertical unit of elevation gain.
+    elevation_penalty: float = 4.0 # Define the numeric magnitude of the elevation penalty: how many distance units are added per each vertical unit of elevation gain.
 
     turns: bool = False # Define if turns along the route should add additional incremental distance penalties
-    turn_threshold: int = 45  # Define an angle (in degrees) that constitutes a turn, measured at a node where two or more network edges meet, e.g. 45.
-    turn_penalty: int = 32 # Define the numeric magnitude of the turn penalty: how many distance units are added per each turn
+    turn_threshold: float = 45.0  # Define an angle (in degrees) that constitutes a turn, measured at a node where two or more network edges meet, e.g. 45.
+    turn_penalty: float = 32.0 # Define the numeric magnitude of the turn penalty: how many distance units are added per each turn
 
     ##——— OUTPUT OPTIONS———
 
