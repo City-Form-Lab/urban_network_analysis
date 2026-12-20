@@ -3,6 +3,15 @@ Changelog
 
 This page will track changes in future UNA releases.
 
+.. rubric:: v2.11.1
+
+- **Batch composite now accepts Feather/Parquet join layers.** The
+  composite step re-read the join layer (network or origins file)
+  with a plain OGR reader, which crashed when the pairing table
+  pointed at a ``.feather`` or ``.parquet`` network. It now uses the
+  same extension-aware loader as Topology, so all formats UNA can
+  load as inputs also work as composite join targets.
+
 .. rubric:: v2.11.0
 
 - **Self-pairs are now always excluded.** When origins and

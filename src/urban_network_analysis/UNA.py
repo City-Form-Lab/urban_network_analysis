@@ -872,7 +872,9 @@ class UNA:
                 group_name = "nodes"
                 src_desc = "topology.network node_points"
             else:
-                gdf = gpd.read_file(join_path)
+                # Extension-aware reader (handles .feather/.parquet as well
+                # as OGR formats), same loader Topology uses internally.
+                gdf = Topology._get_gdf(join_path, keep_columns=None)
                 group_name = os.path.splitext(os.path.basename(join_path))[0]
                 src_desc = join_path
 
