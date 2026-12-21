@@ -119,8 +119,7 @@ class Settings:
     #output_folder_prefix: str = "Prefix_" # It is used in centrality export
     output_file_name: str = "Results"   # It is used in centrality export
     output_log: bool = False  # write logger lines to <run output folder>/<output_file_name>_log.txt
-    # Cached by resolve_output_folder for the current Run* so the log file
-    # and the geojson/feather land in the same timestamped folder.
+
     _run_output_folder: str | None = None
 
 
@@ -463,6 +462,8 @@ class Settings:
             # Tolerate stray whitespace / line breaks in CSV headers
             # (easily introduced when editing pairing tables by hand).
             key = str(key).strip()
+            if key == "_run_output_folder":  # A pairing column with this name will not revive a previous run's output folder.
+                continue
             if key not in valid_fields:
                 continue
             if raw is None or str(raw).strip() in ('', 'nan', 'NaN', 'NaT'):
@@ -514,6 +515,8 @@ class Settings:
             if key not in valid_fields:
                 print(f"Warning: '{key}' from file is not a recognized Settings attribute (skipping)")
                 continue
+            if key == "_run_output_folder":
+                continue
             if key == 'knn_weights' and isinstance(value, str):
                 try:
                     vals = [float(x.strip()) for x in value.split(',')]
@@ -528,6 +531,7 @@ class Settings:
                     except Exception as e:
                         print(f"Warning: Could not convert knn_weights to np.array: {e}")
             setattr(self, key, value)
+        self._run_output_folder = None
         self.Validation()
         print(f"Settings loaded from: {input_path}")
 
@@ -812,6 +816,8 @@ class Settings:
         _defaults = Settings()
         result = {}
         for f in _dc.fields(self):
+            if f.name == "_run_output_folder":
+                continue
             val = getattr(self, f.name)
             default = getattr(_defaults, f.name)
             if compact:

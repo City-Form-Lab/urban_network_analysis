@@ -202,7 +202,12 @@ class UNA:
 
         Resolves the run output folder (including the timestamp subfolder
         when output_wStamp is True) so the log sits with the other outputs.
+
+        Drops any folder pin left by a previous run or a direct export.
+        Do not nest ``_run_logging``: an inner begin would discard the
+        outer pin.
         """
+        self.settings._run_output_folder = None
         self.topology.logger.verbosity = self.settings.logger_verbosity
         output_folder = resolve_output_folder(self.settings, folder_prefix)
         if not self.settings.output_log:
@@ -577,24 +582,24 @@ class UNA:
                 file_name     = self.settings.output_file_name,
             )
 
-        # Route-chain detour scan (k_alternatives only).
-        if self.settings.flow_detour_scan:
-            if self.settings.flow_engine != "k_alternatives":
-                self.topology.logger.log(
-                    "Detours",
-                    "WARNING: flow_detour_scan requires "
-                    "flow_engine='k_alternatives' (the aggregate engine "
-                    "enumerates no discrete routes) — scan skipped.", v=1)
-            else:
-                from .Tools.Detours import Detours
-                from .Engines.Base import write_gdf_outputs
-                self.detour_scan = Detours(self.topology).ScanRoutes(
-                    self.settings, self.flow._route_records)
-                write_gdf_outputs(
-                    self.detour_scan, self.settings,
-                    self.flow.last_output_folder,
-                    (self.settings.output_file_name or "flow") + "_detour_scan",
-                    self.topology.logger, "Detours", desc="route-detour-scan")
+            # Route-chain detour scan (k_alternatives only).
+            if self.settings.flow_detour_scan:
+                if self.settings.flow_engine != "k_alternatives":
+                    self.topology.logger.log(
+                        "Detours",
+                        "WARNING: flow_detour_scan requires "
+                        "flow_engine='k_alternatives' (the aggregate engine "
+                        "enumerates no discrete routes) — scan skipped.", v=1)
+                else:
+                    from .Tools.Detours import Detours
+                    from .Engines.Base import write_gdf_outputs
+                    self.detour_scan = Detours(self.topology).ScanRoutes(
+                        self.settings, self.flow._route_records)
+                    write_gdf_outputs(
+                        self.detour_scan, self.settings,
+                        self.flow.last_output_folder,
+                        (self.settings.output_file_name or "flow") + "_detour_scan",
+                        self.topology.logger, "Detours", desc="route-detour-scan")
 
     def RunDetours(self) -> None:
         """Find point pairs whose network route far exceeds the straight line.
@@ -627,23 +632,24 @@ class UNA:
                         f"(use detour_mode='audit' for the no-input "
                         f"network audit).")
 
-        self.topology.AddNetwork(self.settings)
-        if od_mode:
-            self.topology.AddOrigins(self.settings)
-            self.topology.AddDestinations(self.settings)
+        with self._run_logging("detours_"):
+            self.topology.AddNetwork(self.settings)
+            if od_mode:
+                self.topology.AddOrigins(self.settings)
+                self.topology.AddDestinations(self.settings)
 
-        from .Tools.Detours import Detours
-        self.detours = Detours(self.topology)
-        self.detours.Compute(self.settings)
+            from .Tools.Detours import Detours
+            self.detours = Detours(self.topology)
+            self.detours.Compute(self.settings)
 
-        if self.settings.output_folder is None:
-            self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
+            if self.settings.output_folder is None:
+                self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
 
-        file_name = self.settings.output_file_name
-        if not file_name or file_name == "Results":
-            file_name = "detours"
-        self.detours.Export(self.settings, folder_prefix="detours_",
-                            file_name=file_name)
+            file_name = self.settings.output_file_name
+            if not file_name or file_name == "Results":
+                file_name = "detours"
+            self.detours.Export(self.settings, folder_prefix="detours_",
+                                file_name=file_name)
 
     def RunClusters(self) -> None:
         """Network single-linkage clustering of the origins layer.
@@ -662,21 +668,22 @@ class UNA:
         """
         self.settings.Validation()
 
-        self.topology.AddNetwork(self.settings)
-        self.topology.AddOrigins(self.settings)
+        with self._run_logging("clusters_"):
+            self.topology.AddNetwork(self.settings)
+            self.topology.AddOrigins(self.settings)
 
-        from .Tools.Clusters import Clusters
-        self.clusters = Clusters(self.topology)
-        self.clusters.Compute(self.settings)
+            from .Tools.Clusters import Clusters
+            self.clusters = Clusters(self.topology)
+            self.clusters.Compute(self.settings)
 
-        if self.settings.output_folder is None:
-            self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
+            if self.settings.output_folder is None:
+                self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
 
-        file_name = self.settings.output_file_name
-        if not file_name or file_name == "Results":
-            file_name = "clusters"
-        self.clusters.Export(self.settings, folder_prefix="clusters_",
-                             file_name=file_name)
+            file_name = self.settings.output_file_name
+            if not file_name or file_name == "Results":
+                file_name = "clusters"
+            self.clusters.Export(self.settings, folder_prefix="clusters_",
+                                 file_name=file_name)
 
     def RunFacilityAllocation(self) -> None:
         """Optimal facility siting among candidate locations.
@@ -984,34 +991,35 @@ class UNA:
         if not self.composite_results:
             raise RuntimeError("Call _compute_batch_composite() before _export_batch_composite().")
 
-        settings = self.settings
-        output_folder = resolve_output_folder(settings, folder_prefix)
-        single = len(self.composite_results) == 1
+        with self._run_logging(folder_prefix):
+            settings = self.settings
+            output_folder = resolve_output_folder(settings, folder_prefix)
+            single = len(self.composite_results) == 1
 
-        for group_name, gdf in self.composite_results:
-            # One join target → plain "composite"; several → suffix each
-            # file with its join layer's name.
-            out_name = file_name if single else f"{file_name}_{group_name}"
+            for group_name, gdf in self.composite_results:
+                # One join target → plain "composite"; several → suffix each
+                # file with its join layer's name.
+                out_name = file_name if single else f"{file_name}_{group_name}"
 
-            wrote_any = write_gdf_outputs(
-                gdf, settings, output_folder, out_name,
-                self.topology.logger, "RunBatch", desc="Composite", csv_drop_geometry=False,
-            )
-
-            if not wrote_any:
-                path = os.path.join(output_folder, f"{out_name}.csv")
-                csv_gdf = (gdf.drop(columns="geometry")
-                           if "geometry" in gdf.columns else gdf)
-                csv_gdf.to_csv(path, index=False, sep=settings.csv_delimiter)
-                self.topology.logger.log(
-                    'RunBatch',
-                    f"Composite CSV → {path} (fallback: no output_* flag was set)",
-                    v=1,
+                wrote_any = write_gdf_outputs(
+                    gdf, settings, output_folder, out_name,
+                    self.topology.logger, "RunBatch", desc="Composite", csv_drop_geometry=False,
                 )
 
-        self.topology.logger.log(
-            'RunBatch',
-            f"All composite outputs ({len(self.composite_results)} "
-            f"composite{'s' if not single else ''}) written to {output_folder}",
-            v=1,
-        )
+                if not wrote_any:
+                    path = os.path.join(output_folder, f"{out_name}.csv")
+                    csv_gdf = (gdf.drop(columns="geometry")
+                               if "geometry" in gdf.columns else gdf)
+                    csv_gdf.to_csv(path, index=False, sep=settings.csv_delimiter)
+                    self.topology.logger.log(
+                        'RunBatch',
+                        f"Composite CSV → {path} (fallback: no output_* flag was set)",
+                        v=1,
+                    )
+
+            self.topology.logger.log(
+                'RunBatch',
+                f"All composite outputs ({len(self.composite_results)} "
+                f"composite{'s' if not single else ''}) written to {output_folder}",
+                v=1,
+            )
