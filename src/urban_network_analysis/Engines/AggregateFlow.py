@@ -668,8 +668,16 @@ class AggregateFlow(Base):
             else:
                 G.add_edge(v, u, weight=w_vu, id=i, dir=1)
 
-        # Destination virtual nodes — BIDIRECTIONAL connectors (a trip
-        # can approach the destination's snap edge from either endpoint).
+        # Destination virtual nodes — UNIDIRECTIONAL connectors INTO the
+        # virtual node (d_start → V and d_end → V), so a trip can still
+        # approach the destination's snap edge from either endpoint.
+        # No V → node arcs: the backward Dijkstra runs on the transposed
+        # CSR, so outgoing arcs are never needed — and if present they
+        # open a spurious pass-through channel ACROSS the snap edge via
+        # the virtual node, whose two connector arcs both carry the snap
+        # edge's id, double-attributing any flow that uses it (a
+        # zero-trip destination snapped onto another pair's route
+        # inflated that edge's flow; fixed in v2.12.1).
         d_corr_start, d_corr_end = self.topology.get_partial_edge_corrections(
             dest, for_origins=False
         )
@@ -684,9 +692,11 @@ class AggregateFlow(Base):
                 w_start += float(d_corr_start[d_pos])
                 w_end   += float(d_corr_end[d_pos])
             G.add_node(d_node, node_type="destination", d_pos=d_pos)
-            self._add_directed_connector(G, d_start, d_node, w_start, near_id, dir_bit=0)
+            self._add_directed_connector(G, d_start, d_node, w_start, near_id, dir_bit=0,
+                                         bidirectional=False)
             if d_end != d_start:
-                self._add_directed_connector(G, d_end, d_node, w_end, near_id, dir_bit=1)
+                self._add_directed_connector(G, d_end, d_node, w_end, near_id, dir_bit=1,
+                                             bidirectional=False)
 
         # Origin virtual nodes — UNIDIRECTIONAL connectors (V → o_start,
         # V → o_end) — origin is a source, not a sink, so we only need

@@ -3,6 +3,21 @@ Changelog
 
 This page will track changes in future UNA releases.
 
+.. rubric:: v2.12.1
+
+- **Pass-through destination attribution fix (both flow engines).**
+  Destination connector arcs were bidirectional, which opened a
+  spurious parallel channel across a destination's snap edge via its
+  virtual node; both connector arcs carry the snap edge's id, so flow
+  routed through the channel was attributed to that edge twice. Any
+  destination snapped onto another OD pair's route — even one
+  receiving zero trips — inflated that edge's flow (e.g. 12.5
+  reported where 10 crossed). Connectors are now one-way into the
+  virtual node (still approachable from both snap-edge endpoints; no
+  search ever needs to leave a destination node). RESULTS CHANGE on
+  edges where a destination lies on other pairs' routes — flows there
+  decrease to the correct value.
+
 .. rubric:: v2.12.0
 
 - **AggregateFlow honors ``flow_k_nearest_destinations``.** The
