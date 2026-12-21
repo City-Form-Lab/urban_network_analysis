@@ -471,6 +471,35 @@ class AggregateFlow(Base):
         decay_method = str(s.flow_decay_method).strip().lower()
         gravity_cap  = float(s.flow_gravity_cap)
 
+        # K-nearest destination cap (same setting, same semantics as the
+        # k_alternatives engine): 0 = no cap; k > 0 keeps only the k
+        # nearest reachable destinations per origin (by shortest network
+        # cost) before trip volumes are computed.  Resolve the deprecated
+        # alias exactly like Flow does.
+        k_nearest_new = int(s.flow_k_nearest_destinations)
+        k_nearest_old = int(s.flow_max_destinations_per_origin)
+        if k_nearest_new > 0 and k_nearest_old > 0 and k_nearest_new != k_nearest_old:
+            self.logger.log(
+                "AggregateFlow",
+                f"WARNING: both flow_k_nearest_destinations={k_nearest_new} and "
+                f"the deprecated alias flow_max_destinations_per_origin={k_nearest_old} "
+                f"are set with different values.  Using the new name ({k_nearest_new}).", v=1,
+            )
+        elif k_nearest_old > 0 and k_nearest_new == 0:
+            self.logger.log(
+                "AggregateFlow",
+                f"DEPRECATION: flow_max_destinations_per_origin={k_nearest_old} "
+                f"has been renamed to flow_k_nearest_destinations.  "
+                f"The old name still works but will be removed.", v=1,
+            )
+        k_nearest = k_nearest_new if k_nearest_new > 0 else k_nearest_old
+        if k_nearest > 0:
+            self.logger.log(
+                "AggregateFlow",
+                f"K-nearest destination cap: each origin sends trips to at "
+                f"most the {k_nearest} nearest reachable destinations.", v=1,
+            )
+
         raw_pp = str(s.flow_path_detour_penalty).strip().lower()
         path_penalty = "equal" if raw_pp in ("", "equal", "uniform", "flat") else _normalize_method(raw_pp)
 
@@ -568,6 +597,7 @@ class AggregateFlow(Base):
             decay_curve       = decay_curve,
             decay_method      = decay_method,
             gravity_cap       = gravity_cap,
+            k_nearest         = k_nearest,
             path_penalty      = path_penalty,
             route_beta        = route_beta_effective,
             route_midpoint    = route_midpoint,
@@ -1137,6 +1167,7 @@ class AggregateFlow(Base):
                         radius, gravity_beta, decay_on, decay_curve_dcy,
                         use_nearest, use_d_weights,
                         ns["decay_method"], float(ns["gravity_cap"]),
+                        int(ns["k_nearest"]),
                     )
 
                     for d_idx in range(n_dest):
@@ -1448,6 +1479,7 @@ class AggregateFlow(Base):
                         radius, gravity_beta, decay_on, decay_curve_dcy,
                         use_nearest, use_d_weights,
                         ns["decay_method"], float(ns["gravity_cap"]),
+                        int(ns["k_nearest"]),
                     )
 
                     for d_idx in range(n_dest):
@@ -1559,7 +1591,7 @@ class AggregateFlow(Base):
 def _compute_trip_volumes(
     o_weight, dest_weights, d_shortest_arr,
     radius, gravity_beta, decay_on, decay_curve, use_nearest, use_d_weights,
-    decay_method, gravity_cap,
+    decay_method, gravity_cap, k_nearest=0,
 ):
     """Return per-destination trip volume for this origin.
 
@@ -1570,6 +1602,13 @@ def _compute_trip_volumes(
         split by Huff share (weight · decay).
       * decay on, method='gravity_cap' → total = o_weight · min(Σg/cap, 1);
         split by Huff share.
+
+    k_nearest > 0 restricts the reachable set to the k nearest
+    destinations (by shortest network cost) BEFORE any of the math
+    above — same semantics as flow_k_nearest_destinations in the
+    k_alternatives engine.  The nearest destination always survives
+    the cap, so 'closest'-method totals are unaffected; gravity sums
+    (Huff shares, gravity_cap totals) run over the kept k only.
     """
     n_dest = d_shortest_arr.shape[0]
     trips  = np.zeros(n_dest, dtype=np.float64)
@@ -1577,6 +1616,13 @@ def _compute_trip_volumes(
     reachable = np.isfinite(d_shortest_arr) & (d_shortest_arr <= radius)
     if not reachable.any():
         return trips
+
+    if k_nearest > 0 and int(reachable.sum()) > k_nearest:
+        masked = np.where(reachable, d_shortest_arr, np.inf)
+        keep   = np.argpartition(masked, k_nearest - 1)[:k_nearest]
+        capped = np.zeros(n_dest, dtype=bool)
+        capped[keep] = True
+        reachable = reachable & capped
 
     if not decay_on:
         if use_nearest:

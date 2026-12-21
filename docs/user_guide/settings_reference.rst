@@ -911,10 +911,21 @@ K-nearest destinations cap
    :Default: ``0``
 
    Cap on how many destinations each origin routes to — the *k* nearest
-   by network distance. ``0`` means "no user cap"; the engine's internal
-   hard ceiling of 4000 still applies for memory safety.
+   by network distance. ``0`` means "no user cap".
    ``flow_k_nearest_destinations = 1`` is equivalent to
    ``use_nearest_destination = True``.
+
+   Honored by **both flow engines** (since v2.12.0). In
+   ``k_alternatives`` an internal hard ceiling of 4000 additionally
+   applies for memory safety; ``aggregate_flow`` has no internal
+   ceiling. In both engines the cap restricts the destination set
+   *before* trip volumes are computed, so capping to *k* gives exactly
+   the same result as running against a destination layer containing
+   only those *k* points: with ``flow_decay_method = "closest"`` the
+   origin's total outflow is unchanged (the nearest destination always
+   survives the cap) and trips redistribute among the kept *k*; with
+   ``"gravity_cap"`` the gravity sum runs over the kept *k* only, so
+   total trips can decrease when the cap was not saturated.
 
 .. py:data:: flow_max_destinations_per_origin
 

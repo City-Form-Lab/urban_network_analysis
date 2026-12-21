@@ -3,6 +3,20 @@ Changelog
 
 This page will track changes in future UNA releases.
 
+.. rubric:: v2.12.0
+
+- **AggregateFlow honors ``flow_k_nearest_destinations``.** The
+  k-nearest destination cap (previously k_alternatives-only) now works
+  identically in the aggregate_flow engine: each origin sends trips to
+  at most the *k* nearest reachable destinations, applied before trip
+  volumes are computed, so a capped run equals an uncapped run against
+  a layer of only those *k* points. With the default ``"closest"``
+  decay method the origin's total outflow is unchanged (the nearest
+  destination always survives the cap); with ``"gravity_cap"`` the
+  gravity sum runs over the kept *k* only. The deprecated alias
+  ``flow_max_destinations_per_origin`` is resolved the same way as in
+  k_alternatives. No results change unless the cap is set.
+
 .. rubric:: v2.11.1
 
 - **Batch composite now accepts Feather/Parquet join layers.** The
