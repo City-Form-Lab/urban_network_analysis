@@ -73,7 +73,7 @@ urban_network_analysis.about()
 
 The printed version and commit date reflect your installed copy.
 (`urban_network_analysis.__version__` still returns the bare version
-string, e.g. `"2.7.0"`.)
+string, e.g. `"2.12.0"`.)
 
 ## Quick start
 
