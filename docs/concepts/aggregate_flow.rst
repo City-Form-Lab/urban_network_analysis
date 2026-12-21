@@ -94,6 +94,23 @@ configuration is:
    una.settings.flow_path_detour_penalty    = "exponential"
    una.settings.flow_route_enumeration_beta = 0.05   # higher = sharper concentration
 
+With the ``"logistic"`` penalty, setting
+:py:data:`../user_guide/settings_reference:flow_route_enumeration_logistic_midpoint`
+to ``"auto"`` scales the curve to each OD pair's own detour budget
+(midpoint = :py:data:`../user_guide/settings_reference:flow_route_penalty_midpoint_fraction`
+× the pair's allowed excess), so every trip length gets the same
+relative weight profile — 0.99 at the shortest path, 0.5 at the
+fraction point, and (with the default fraction 0.5) 0.01 exactly at
+the envelope edge, where admissibility ends. This pairs naturally
+with the ``"power"`` detour mode: one behavioral tolerance curve
+then drives both the hard envelope and the soft weighting:
+
+.. code-block:: python
+
+   una.settings.flow_detour_mode                       = "power"
+   una.settings.flow_path_detour_penalty               = "logistic"
+   una.settings.flow_route_enumeration_logistic_midpoint = "auto"
+
 Each arc's share then travels shortest(origin → *u*) + arc +
 shortest(*v* → destination) along the two gradient trees, accumulated
 onto edges in two linear passes.

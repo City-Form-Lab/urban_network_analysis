@@ -577,6 +577,107 @@ class UNA:
                 file_name     = self.settings.output_file_name,
             )
 
+        # Route-chain detour scan (k_alternatives only).
+        if self.settings.flow_detour_scan:
+            if self.settings.flow_engine != "k_alternatives":
+                self.topology.logger.log(
+                    "Detours",
+                    "WARNING: flow_detour_scan requires "
+                    "flow_engine='k_alternatives' (the aggregate engine "
+                    "enumerates no discrete routes) — scan skipped.", v=1)
+            else:
+                from .Tools.Detours import Detours
+                from .Engines.Base import write_gdf_outputs
+                self.detour_scan = Detours(self.topology).ScanRoutes(
+                    self.settings, self.flow._route_records)
+                write_gdf_outputs(
+                    self.detour_scan, self.settings,
+                    self.flow.last_output_folder,
+                    (self.settings.output_file_name or "flow") + "_detour_scan",
+                    self.topology.logger, "Detours", desc="route-detour-scan")
+
+    def RunDetours(self) -> None:
+        """Find point pairs whose network route far exceeds the straight line.
+
+        detour_mode="od": evaluates origins_file x destinations_file
+        pairs within settings.detour_pair_radius (straight-line).
+        detour_mode="audit" (default): network-permeability audit over
+        all network nodes (plus segment midpoints by default),
+        optionally clipped to settings.detour_study_area_file; the
+        origins/destinations files are ignored.
+
+        A pair is flagged when network distance exceeds
+        detour_circuity_threshold x straight-line distance; searches
+        stop at detour_network_cutoff x straight-line (beyond that the
+        pair is reported unreachable). Network distances use GEOMETRIC
+        length regardless of network_weight_column.
+
+        Output: detours.* — one straight LineString per (flagged) pair
+        with o_id, d_id, euclid_d, network_d, circuity, flagged,
+        unreachable (+ o_weight / d_weight / criticality in O-D mode).
+        """
+        self.settings.Validation()
+
+        od_mode = str(self.settings.detour_mode).strip().lower() == "od"
+        if od_mode:
+            for f in ("origins_file", "destinations_file"):
+                if not (getattr(self.settings, f) or '').strip():
+                    raise ValueError(
+                        f"detour_mode='od' requires {f} to be set "
+                        f"(use detour_mode='audit' for the no-input "
+                        f"network audit).")
+
+        self.topology.AddNetwork(self.settings)
+        if od_mode:
+            self.topology.AddOrigins(self.settings)
+            self.topology.AddDestinations(self.settings)
+
+        from .Tools.Detours import Detours
+        self.detours = Detours(self.topology)
+        self.detours.Compute(self.settings)
+
+        if self.settings.output_folder is None:
+            self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
+
+        file_name = self.settings.output_file_name
+        if not file_name or file_name == "Results":
+            file_name = "detours"
+        self.detours.Export(self.settings, folder_prefix="detours_",
+                            file_name=file_name)
+
+    def RunClusters(self) -> None:
+        """Network single-linkage clustering of the origins layer.
+
+        A point joins a cluster when it is within
+        settings.cluster_radius NETWORK distance (geometric length) of
+        at least one other member; a cluster is kept when it has at
+        least cluster_min_points members AND (when cluster_min_weight
+        > 0) at least that sum of origin weights.
+
+        Outputs: <name>_points.* (input points with cluster_id, -1 for
+        non-members, plus cluster_size / cluster_weight) and
+        <name>_clusters.* (one row per cluster with n_points,
+        weight_sum, n_edges, extent_length and the dissolved
+        member-edge network extent as geometry).
+        """
+        self.settings.Validation()
+
+        self.topology.AddNetwork(self.settings)
+        self.topology.AddOrigins(self.settings)
+
+        from .Tools.Clusters import Clusters
+        self.clusters = Clusters(self.topology)
+        self.clusters.Compute(self.settings)
+
+        if self.settings.output_folder is None:
+            self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
+
+        file_name = self.settings.output_file_name
+        if not file_name or file_name == "Results":
+            file_name = "clusters"
+        self.clusters.Export(self.settings, folder_prefix="clusters_",
+                             file_name=file_name)
+
     def RunFacilityAllocation(self) -> None:
         """Optimal facility siting among candidate locations.
 
@@ -831,7 +932,9 @@ class UNA:
                 group_name = "nodes"
                 src_desc = "topology.network node_points"
             else:
-                gdf = gpd.read_file(join_path)
+                # Extension-aware reader (handles .feather/.parquet as well
+                # as OGR formats), same loader Topology uses internally.
+                gdf = Topology._get_gdf(join_path, keep_columns=None)
                 group_name = os.path.splitext(os.path.basename(join_path))[0]
                 src_desc = join_path
 

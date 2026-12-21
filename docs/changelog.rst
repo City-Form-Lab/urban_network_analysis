@@ -11,6 +11,152 @@ This page will track changes in future UNA releases.
   destinations that share its id and sums those pairs into the usual
   edge and node flow. When both are set, ``RunAccessibility()`` and 
   ``RunODM()`` warn and still use every origin and destination.
+- **Origin batching for assigned-pair aggregate flow.** Set
+  ``flow_od_batch_size`` to a positive origin count and
+  ``aggregate_flow`` processes assigned pairs in chunks of that size,
+  summing each chunk into the same edge and node flow. ``0`` (the
+  default) keeps one pass with all nodes. The setting is ignored 
+  unless both id columns are set.
+- **Run log file.** Set ``output_log = True`` to write the timed
+  logger lines that print to the terminal into
+  ``<output_file_name>_log.txt`` in the run output folder. The
+  terminal still prints as usual.
+
+.. rubric:: v2.11.1
+
+- **Batch composite now accepts Feather/Parquet join layers.** The
+  composite step re-read the join layer (network or origins file)
+  with a plain OGR reader, which crashed when the pairing table
+  pointed at a ``.feather`` or ``.parquet`` network. It now uses the
+  same extension-aware loader as Topology, so all formats UNA can
+  load as inputs also work as composite join targets.
+
+.. rubric:: v2.11.0
+
+- **Self-pairs are now always excluded.** When origins and
+  destinations come from the same file, a point is never its own
+  destination — in both flow engines (no self-trips in Huff splits,
+  gravity sums, caps, or nearest-destination selection) and in all
+  accessibility engines (Reach / Gravity / KNN count the other
+  points only). Previously a point's strongest Huff destination was
+  itself at distance 0, and ``use_nearest_destination`` with a shared
+  layer sent 100% of trips nowhere. RESULTS CHANGE for every
+  same-layer run (e.g. home-to-home trip types): flows increase as
+  formerly self-allocated trips are redistributed to real
+  destinations. Identity is by file path; separate files with
+  identical content remain distinct layers.
+- **Snap distance cutoff.** Points farther than
+  ``snap_distance_cutoff`` (default 250 network units) from the
+  network are dropped with a logged warning instead of silently
+  snapping to the nearest edge — guarding against stray geocodes and
+  points outside clipped networks. Applies to origins, destinations,
+  observers and obstacles; every layer load now logs its
+  snap-distance distribution. Set 0 for the old snap-everything
+  behavior. RESULTS CHANGE for layers that previously contained
+  far-away points.
+
+.. rubric:: v2.10.1
+
+- **Decimal settings no longer truncated in pairing tables.** Six
+  continuous settings were declared as integers
+  (``search_radius``, ``gravity_logistic_midpoint``,
+  ``gravity_plateau``, ``elevation_penalty``, ``turn_threshold``,
+  ``turn_penalty``), which made the batch CSV loader truncate decimal
+  values — e.g. the calibrated ``elevation_penalty = 3.8`` became 3
+  and ``turn_penalty = 34.4`` became 34. All six are now floats;
+  direct assignment in scripts was never affected.
+
+.. rubric:: v2.10.0
+
+- **Clusters tool.** New ``RunClusters()`` finds point clusters along
+  the network (single-linkage under network distance): a point joins
+  a cluster when within ``cluster_radius`` network distance of
+  another member; clusters are kept when they satisfy BOTH
+  ``cluster_min_points`` and (when set) ``cluster_min_weight`` — the
+  weight criterion is new relative to the Rhino toolbox's Clusters
+  tool. Outputs the labeled points (``cluster_id``, -1 for
+  non-members) and one row per cluster with its member-edge network
+  extent as geometry (the streets the cluster occupies, not a convex
+  hull). See :doc:`user_guide/run_clusters`.
+
+.. rubric:: v2.9.0
+
+- **Detours tool.** New ``RunDetours()`` finds point pairs whose
+  shortest network route far exceeds the straight line between them
+  and writes one straight LineString per flagged pair — candidate
+  crosswalks, through-block links, and other connectivity gaps. Two
+  modes: ``detour_mode="audit"`` (default) pairs every network node
+  and segment midpoint within ``detour_pair_radius`` with no input
+  files needed; ``detour_mode="od"`` evaluates origins × destinations
+  pairs and adds ``o_weight`` / ``d_weight`` / ``criticality``
+  columns for ranking. Pairs unreachable within
+  ``detour_network_cutoff`` × straight-line are reported as such.
+  Network distances use geometric length regardless of
+  ``network_weight_column``. See :doc:`user_guide/run_detours`.
+- **Route-chain detour scan.** ``flow_detour_scan = True`` on a
+  k_alternatives flow run scans every enumerated route (all ranks)
+  for point pairs far apart along the walk but close in space, then
+  VERIFIES each candidate against the network's true shortest
+  distance — a pair is reported only when the network itself offers
+  no connection better than the threshold. One line per unique pair
+  with ``euclid_d`` / ``network_d`` / ``max_circuity`` /
+  ``mean_circuity`` / ``n_routes`` / ``n_od_pairs`` /
+  ``total_flow`` (the headline ranking column: predicted trips
+  affected). The routes export gains a ``route_flow`` column (each
+  route's assigned flow volume).
+- **Network cost floor hardened.** The NaN/non-positive fallback for
+  custom ``network_weight_column`` values now floors at 0.01 network
+  units, so degenerate zero-length geometries can no longer
+  re-introduce zero traversal costs.
+
+.. rubric:: v2.8.1
+
+- **Per-OD logistic midpoint is now the default.**
+  ``flow_route_enumeration_logistic_midpoint`` defaults to ``"auto"``
+  (was ``150.0``): the logistic path penalty now scales to each OD
+  pair's own detour budget regardless of ``flow_detour_mode``, instead
+  of using one absolute midpoint in meters. Default logistic flow
+  results change accordingly; set the midpoint to a number (e.g.
+  ``150``) to reproduce pre-2.8.1 behavior. Tutorials 3 and 4 pin the
+  legacy value explicitly so their published figures remain exact.
+
+.. rubric:: v2.8.0
+
+- **Power-law detour envelopes.** New ``flow_detour_mode = "power"``
+  sets each OD pair's allowed detour *excess* to
+  ``gamma * d^alpha`` of its shortest cost ``d``
+  (``flow_detour_power_gamma``, ``flow_detour_power_alpha``), so the
+  relative detour tolerance declines with trip length as observed in
+  GPS route-choice data. Opt-in; ``"ratio"`` remains the default.
+- **Per-OD logistic path-penalty midpoint.**
+  ``flow_route_enumeration_logistic_midpoint`` now also accepts
+  ``"auto"``: the midpoint becomes
+  ``flow_route_penalty_midpoint_fraction`` × each pair's allowed
+  excess, giving the same relative weight profile at every trip
+  length (with fraction 0.5, split weight reaches 0.01 exactly at
+  the detour-budget edge). Opt-in; the numeric global midpoint
+  remains the default.
+- **aggregate_flow logistic parity fix.** The aggregate engine's
+  logistic path penalty was missing the midpoint shift and was
+  therefore much sharper than k_alternatives' for the same midpoint
+  (relative weight ~2 % at the midpoint instead of the documented
+  50 %). It now matches the documented convention and the
+  k_alternatives implementation: weight 0.99 at zero excess, 0.5 at
+  the midpoint, 0.01 at twice the midpoint. Logistic-penalty
+  aggregate results change accordingly (flow spreads somewhat
+  farther into the envelope); exponential and equal penalties are
+  unaffected.
+
+.. rubric:: v2.7.2
+
+- **aggregate_flow: exact shortest-path envelopes fixed.** With
+  ``flow_detour_ratio = 1.0`` the admissibility budget equaled the
+  shortest cost exactly, and floating-point noise (~1e-10) excluded
+  some true shortest-path arcs — fragmenting the path. The detour
+  cutoff now carries a micrometer-scale float-safety margin; at
+  ratio 1.0 the aggregate engine reproduces the k_alternatives
+  shortest-path flows exactly. Results at ratios > 1 are unchanged
+  (the margin is far below the network's cost precision).
 
 .. rubric:: v2.7.1
 

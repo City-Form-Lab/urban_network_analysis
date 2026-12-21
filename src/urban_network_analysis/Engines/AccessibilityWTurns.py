@@ -619,6 +619,9 @@ class AccessibilityWTurns(Base):
                 state_distances = self._dijkstra_state_graph(state_graph, origin_states, origin_weights, float(settings.search_radius))
                 node_distances = self._distance_to_nodes(state_graph, state_distances)
                 d_distances = self._destination_distances(node_distances, d_terminal_idxs, d_terminal_weights)
+                if getattr(self.topology, "same_origins_destinations", False) \
+                        and origin_idx < d_distances.shape[0]:
+                    d_distances[origin_idx] = np.inf  # a point never counts itself
                 reach[origin_idx], gravity_exponential[origin_idx], gravity_logistic[origin_idx], knn_access[origin_idx] = self._access_metrics(d_distances, d_weights, settings)
                 bar.update(1)
         finally:

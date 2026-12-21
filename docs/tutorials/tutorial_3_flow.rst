@@ -292,6 +292,9 @@ identical, the switch is one line:
 .. code-block:: python
 
    una.settings.flow_engine = "aggregate_flow"
+   # Pin the pre-v2.8.1 logistic midpoint so the figures below are
+   # reproducible on any version (the default is now "auto").
+   una.settings.flow_route_enumeration_logistic_midpoint = 150
 
    una.RunFlow()
 

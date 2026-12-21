@@ -45,7 +45,7 @@ The detour envelope — which alternatives count?
 
 An "alternative" is any path from origin *o* to destination *d* whose
 total cost stays within a **detour envelope** — a fixed budget above
-the shortest path. Three envelope modes are available via
+the shortest path. Four envelope modes are available via
 :py:data:`../user_guide/settings_reference:flow_detour_mode`:
 
 .. list-table::
@@ -64,13 +64,24 @@ the shortest path. Three envelope modes are available via
      - Additive — up to ``flow_detour_buffer`` extra meters allowed.
    * - ``"min"``
      - ``min(ratio, buffer)``
-     - Tighter of the two — recommended for pedestrians.
+     - Tighter of the two — the ratio binds on short trips, the
+       buffer on long ones. Conservative; keeps envelopes small.
+   * - ``"power"``
+     - ``shortest + γ·shortest^α``
+     - Sub-linear excess — the *relative* tolerance declines smoothly
+       with trip length while the absolute slack keeps growing.
 
-The ``"min"`` mode is the workhorse. On a very short trip (say 200 m),
-a 15 % ratio would only permit 30 m of detour — too tight — so the
-buffer (100 m) kicks in. On a long trip (say 2 km), a 100 m buffer
-would only allow 5 % detour — too tight — so the ratio (15 %)
-kicks in.
+The ``"power"`` mode matches observed route-choice behavior most
+closely. GPS trajectory studies show that pedestrians accept large
+*percentage* detours on short trips (crossing a block the long way
+around) but only small percentage detours on long trips — the
+tolerated excess grows with trip length, but sub-linearly. With the
+default ``flow_detour_power_gamma = 3.5`` and
+``flow_detour_power_alpha = 0.55``, a 100 m trip may detour ~44 m
+(ratio 1.44), a 1 km trip ~160 m (1.16), and a 10 km trip ~550 m
+(1.055). ``α = 1`` reproduces ratio-like behavior and ``α = 0``
+buffer-like behavior. Both parameters can be estimated from observed
+routes by regressing log(excess) on log(shortest length).
 
 
 Enumerating alternatives — Plateau's penalty method

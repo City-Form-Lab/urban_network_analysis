@@ -127,9 +127,11 @@ the shape of the output:
      - How much longer than shortest an "acceptable" alternative can be.
        ``1.15`` allows 15 % detours — a reasonable pedestrian default.
    * - :py:data:`settings_reference:flow_detour_mode`
-     - ``"ratio"``, ``"buffer"``, or ``"min"``. ``"min"`` is
-       recommended — combines proportional ratio with an absolute
-       buffer so short trips aren't unfairly clipped.
+     - ``"ratio"``, ``"buffer"``, ``"min"``, or ``"power"``.
+       ``"power"`` scales the allowed detour sub-linearly with trip
+       length (generous on short trips, proportionally tighter on
+       long ones), matching observed pedestrian route-choice
+       behavior; ``"min"`` takes the tighter of ratio and buffer.
    * - :py:data:`settings_reference:flow_n_alternatives`
      - Cap on paths per OD pair. ``10`` is lean, ``30–50`` gives richer
        flow patterns.
@@ -331,6 +333,16 @@ Example — homes to bus stops in Cambridge
    una.settings.flow_n_alternatives       = 30
 
    una.RunFlow()
+
+.. note::
+
+   **Self-pairs are always excluded.** When ``origins_file`` and
+   ``destinations_file`` are the SAME file, each point is never its
+   own destination: it generates no self-trips, contributes nothing
+   to its own gravity or Huff denominator, and with
+   ``use_nearest_destination = True`` its nearest destination is the
+   nearest OTHER point. Two different files with identical content
+   are treated as different layers (identity = same file path).
 
 Produces per-edge foot-traffic estimates for every residential-to-transit
 trip in Cambridge, with the Huff destination-choice model splitting each

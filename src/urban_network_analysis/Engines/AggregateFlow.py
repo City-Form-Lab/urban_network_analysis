@@ -122,7 +122,7 @@ from . import _betweenness_numba as _bnumba
 
 
 _VALID_METHODS = ("none", "exponential", "logistic")
-_VALID_MODES   = ("ratio", "buffer", "min")
+_VALID_MODES   = ("ratio", "buffer", "min", "power")
 
 
 def _normalize_method(name) -> str:
@@ -141,14 +141,30 @@ def _normalize_method(name) -> str:
     )
 
 
-def _cutoff_for_shortest(shortest_d: float, mode: str, ratio: float, buffer: float) -> float:
+def _cutoff_for_shortest(shortest_d: float, mode: str, ratio: float, buffer: float,
+                         gamma: float = 0.0, alpha: float = 0.0) -> float:
     if mode == "ratio":
-        return shortest_d * ratio
-    if mode == "buffer":
-        return shortest_d + buffer
-    if mode == "min":
-        return min(shortest_d * ratio, shortest_d + buffer)
-    raise ValueError(f"Unknown detour_mode {mode!r}, expected one of {_VALID_MODES}.")
+        cutoff = shortest_d * ratio
+    elif mode == "buffer":
+        cutoff = shortest_d + buffer
+    elif mode == "min":
+        cutoff = min(shortest_d * ratio, shortest_d + buffer)
+    elif mode == "power":
+        # Sub-linear excess: allowed detour = gamma * d^alpha, so the
+        # RELATIVE tolerance declines with trip length (matching GPS
+        # route-choice evidence) while the absolute slack keeps growing.
+        # alpha=1 reproduces ratio behaviour, alpha=0 reproduces buffer.
+        cutoff = shortest_d + gamma * (shortest_d ** alpha if shortest_d > 0.0 else 0.0)
+    else:
+        raise ValueError(f"Unknown detour_mode {mode!r}, expected one of {_VALID_MODES}.")
+    # Float-safety margin. With flow_detour_ratio = 1.0 the budget equals
+    # the shortest cost EXACTLY, and arcs on the true shortest path whose
+    # d_o + w + d_d accumulates ~1e-10 of floating-point error fall just
+    # over the line — fragmenting the path (the dead-end pruning then
+    # cascades the gaps). A micrometer-scale tolerance admits them while
+    # being far below the smallest real cost difference the network can
+    # express (weights are rounded to network_precision decimals).
+    return cutoff + 1e-6 + 1e-9 * cutoff
 
 
 # ======================================================================
@@ -184,9 +200,14 @@ def _decay(curve_id, beta, midpoint, excess):
         if excess <= 0.0:
             return 1.0
         return np.exp(-beta * excess)
-    # Logistic (ln(99)/midpoint convention).
+    # Logistic (ln(99)/midpoint convention): weight 0.99 at zero excess,
+    # 0.5 at excess = midpoint, 0.01 at excess = 2*midpoint.  The
+    # midpoint SHIFT matches Flow.py (k_alternatives) and the documented
+    # Settings semantics; before v2.8 this kernel omitted the shift,
+    # making the aggregate engine's logistic much sharper than k_alt's
+    # for the same midpoint.
     k = np.log(99.0) / midpoint
-    return 1.0 / (1.0 + np.exp(k * excess))
+    return 1.0 / (1.0 + np.exp(k * (excess - midpoint)))
 
 
 @nb.njit(cache=True, fastmath=True)
@@ -474,7 +495,27 @@ class AggregateFlow(Base):
 
         gravity_midpoint = float(s.gravity_logistic_midpoint)
         route_beta       = float(s.flow_route_enumeration_beta)
-        route_midpoint   = float(s.flow_route_enumeration_logistic_midpoint)
+
+        # Midpoint: a number (global, legacy) or "auto" (per-OD:
+        # midpoint_od = kappa * that pair's allowed excess budget).
+        _mp_raw = s.flow_route_enumeration_logistic_midpoint
+        midpoint_auto = isinstance(_mp_raw, str) and _mp_raw.strip().lower() == "auto"
+        route_midpoint = 0.0 if midpoint_auto else float(_mp_raw)
+        kappa = float(s.flow_route_penalty_midpoint_fraction)
+
+        power_gamma = float(s.flow_detour_power_gamma)
+        power_alpha = float(s.flow_detour_power_alpha)
+
+        if midpoint_auto and path_penalty == "logistic":
+            self.logger.log(
+                "AggregateFlow",
+                f"Logistic path penalty midpoint='auto': per-OD midpoint = "
+                f"{kappa:g} x (detour budget - shortest cost). Weight "
+                f"profile at every trip length: 0.99 at the shortest "
+                f"path, 0.5 at the fraction point"
+                + (", 0.01 at the budget edge." if abs(kappa - 0.5) < 1e-12
+                   else "."), v=1,
+            )
 
         if path_penalty == "exponential" and route_beta <= 0.0:
             self.logger.log(
@@ -484,13 +525,15 @@ class AggregateFlow(Base):
                 "will share equal weight (decay degenerates to flat).  "
                 "Set flow_route_enumeration_beta > 0.", v=1,
             )
-        if path_penalty == "logistic" and route_midpoint <= 0.0 and route_beta <= 0.0:
+        if (path_penalty == "logistic" and not midpoint_auto
+                and route_midpoint <= 0.0 and route_beta <= 0.0):
             self.logger.log(
                 "AggregateFlow",
                 "WARNING: flow_path_detour_penalty='logistic' but "
                 "neither flow_route_enumeration_logistic_midpoint nor "
                 "flow_route_enumeration_beta is set.  Set the midpoint "
-                "to the path cost at which split weight = 0.5; "
+                "to the path cost at which split weight = 0.5 (or "
+                "'auto' for per-OD scaling); "
                 "k = ln(99)/midpoint is auto-derived.", v=1,
             )
 
@@ -547,6 +590,10 @@ class AggregateFlow(Base):
             path_penalty      = path_penalty,
             route_beta        = route_beta_effective,
             route_midpoint    = route_midpoint,
+            midpoint_auto     = midpoint_auto,
+            kappa             = kappa,
+            power_gamma       = power_gamma,
+            power_alpha       = power_alpha,
             use_o_weights     = bool(s.flow_origin_weights),
             use_d_weights     = bool(s.flow_destination_weights),
             use_turns         = bool(s.turns),
@@ -814,12 +861,18 @@ class AggregateFlow(Base):
             "AggregateFlow",
             f"Centrality run (aggregate_flow, via-arc model): "
             f"search_radius={ns['search_radius']}, "
-            f"detour_mode={ns['mode']}, ratio={ns['ratio']}, "
-            f"buffer={ns['buffer']}, decay={ns['decay']}"
+            f"detour_mode={ns['mode']}, "
+            + (f"gamma={ns['power_gamma']}, alpha={ns['power_alpha']}, "
+               if ns['mode'] == "power"
+               else f"ratio={ns['ratio']}, buffer={ns['buffer']}, ")
+            + f"decay={ns['decay']}"
             + (f" (method={ns['decay_method']}, curve={ns['decay_curve']})"
                if ns['decay'] else "")
-            + f", path_penalty={ns['path_penalty']}, "
-            f"turns={ns['use_turns']}"
+            + f", path_penalty={ns['path_penalty']}"
+            + (f" (midpoint=auto, kappa={ns['kappa']:g})"
+               if ns['midpoint_auto'] and ns['path_penalty'] == "logistic"
+               else "")
+            + f", turns={ns['use_turns']}"
             + (", assigned_routing=ON" if ns["assigned_routing"] else ""),
             v=1,
         )
@@ -973,6 +1026,7 @@ class AggregateFlow(Base):
         return float(_cutoff_for_shortest(
             float(ns["search_radius"]), ns["mode"],
             float(ns["ratio"]), float(ns["buffer"]),
+            float(ns["power_gamma"]), float(ns["power_alpha"]),
         ))
 
     def _gradient_limit(self, ns) -> float:
@@ -1236,9 +1290,14 @@ class AggregateFlow(Base):
             decay_curve_id = _DECAY_LOGISTIC
         decay_beta     = float(ns["route_beta"])
         decay_midpoint = float(ns["route_midpoint"]) if ns["route_midpoint"] > 0 else 200.0
+        midpoint_auto  = bool(ns["midpoint_auto"]) and decay_curve_id == _DECAY_LOGISTIC
+        kappa          = float(ns["kappa"])
+        power_gamma    = float(ns["power_gamma"])
+        power_alpha    = float(ns["power_alpha"])
 
         # Trip-generation params.
         radius            = float(ns["search_radius"])
+        same_od           = bool(getattr(self.topology, "same_origins_destinations", False))
         gravity_beta      = float(ns["beta"])
         use_nearest       = bool(ns["closest_dest"])
         decay_on          = bool(ns["decay"])
@@ -1330,13 +1389,22 @@ class AggregateFlow(Base):
                             return_predecessors=True,
                         )
 
-                        d_shortest_arr = d_o[dest_node_ids]
+                        # Copy before writing: this is a view into d_o,
+                        # which the via-arc kernel still reads.
+                        d_shortest_arr = np.array(
+                            d_o[dest_node_ids], dtype=np.float64, copy=True,
+                        )
+                        if same_od:
+                            # same O/D layer: a point never serves itself.
+                            # dest_index maps local rows back to layer
+                            # positions, so batching cannot shift the match.
+                            self_local = np.flatnonzero(dest_index == g_o)
+                            if self_local.size:
+                                d_shortest_arr[self_local] = np.inf
+
                         d_iter = range(n_dest)
                         run_pairs = True
                         if ns["assigned_routing"]:
-                            # Copy before writing: this is a view into d_o,
-                            # which the via-arc kernel still reads.
-                            d_shortest_arr = np.array(d_shortest_arr, dtype=np.float64, copy=True)
                             blocked = np.ones(n_dest, dtype=bool)
                             blocked[allowed] = False
                             d_shortest_arr[blocked] = np.inf
@@ -1365,7 +1433,19 @@ class AggregateFlow(Base):
 
                                 budget = float(_cutoff_for_shortest(
                                     d_shortest, mode, ratio, buffer,
+                                    power_gamma, power_alpha,
                                 ))
+
+                                # Per-OD logistic midpoint ("auto"): a fixed
+                                # fraction of this pair's own excess budget, so
+                                # the weight profile is scale-free across trip
+                                # lengths.
+                                if midpoint_auto:
+                                    mp_od = kappa * max(budget - d_shortest, 0.0)
+                                    if mp_od < 1e-9:
+                                        mp_od = 1e-9
+                                else:
+                                    mp_od = decay_midpoint
 
                                 # Scatter this destination's sparse gradient into
                                 # the reusable dense buffers for the kernel.
@@ -1381,7 +1461,7 @@ class AggregateFlow(Base):
                                     origin_virtual, int(dest_node_ids[d_idx]),
                                     o_edge_id, int(dest_edge_ids[d_idx]),
                                     d_shortest, budget,
-                                    decay_curve_id, decay_beta, decay_midpoint,
+                                    decay_curve_id, decay_beta, mp_od,
                                     trip_vol,
                                     n_net,
                                     buf_AB, buf_BA, buf_node,
@@ -1612,8 +1692,13 @@ class AggregateFlow(Base):
             decay_curve_id = _DECAY_LOGISTIC
         decay_beta     = float(ns["route_beta"])
         decay_midpoint = float(ns["route_midpoint"]) if ns["route_midpoint"] > 0 else 200.0
+        midpoint_auto  = bool(ns["midpoint_auto"]) and decay_curve_id == _DECAY_LOGISTIC
+        kappa          = float(ns["kappa"])
+        power_gamma    = float(ns["power_gamma"])
+        power_alpha    = float(ns["power_alpha"])
 
         radius            = float(ns["search_radius"])
+        same_od           = bool(getattr(self.topology, "same_origins_destinations", False))
         gravity_beta      = float(ns["beta"])
         use_nearest       = bool(ns["closest_dest"])
         decay_on          = bool(ns["decay"])
@@ -1684,11 +1769,17 @@ class AggregateFlow(Base):
                             return_predecessors=True,
                         )
 
-                        d_shortest_arr = d_o[d_states]
+                        d_shortest_arr = np.array(
+                            d_o[d_states], dtype=np.float64, copy=True,
+                        )
+                        if same_od:
+                            self_local = np.flatnonzero(dest_index == g_o)
+                            if self_local.size:
+                                d_shortest_arr[self_local] = np.inf
+
                         d_iter = range(n_dest)
                         run_pairs = True
                         if ns["assigned_routing"]:
-                            d_shortest_arr = np.array(d_shortest_arr, dtype=np.float64, copy=True)
                             blocked = np.ones(n_dest, dtype=bool)
                             blocked[allowed] = False
                             d_shortest_arr[blocked] = np.inf
@@ -1717,7 +1808,15 @@ class AggregateFlow(Base):
 
                                 budget = float(_cutoff_for_shortest(
                                     d_shortest, mode, ratio, buffer,
+                                    power_gamma, power_alpha,
                                 ))
+
+                                if midpoint_auto:
+                                    mp_od = kappa * max(budget - d_shortest, 0.0)
+                                    if mp_od < 1e-9:
+                                        mp_od = 1e-9
+                                else:
+                                    mp_od = decay_midpoint
 
                                 s0, s1 = g_indptr[d_idx], g_indptr[d_idx + 1]
                                 cols = g_nodes[s0:s1]
@@ -1731,7 +1830,7 @@ class AggregateFlow(Base):
                                     n_net + d_idx,
                                     o_edge_id, int(dest_edge_ids[d_idx]),
                                     d_shortest, budget,
-                                    decay_curve_id, decay_beta, decay_midpoint,
+                                    decay_curve_id, decay_beta, mp_od,
                                     trip_vol,
                                     n_net,
                                     buf_AB, buf_BA, buf_node,

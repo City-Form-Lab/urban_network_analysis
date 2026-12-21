@@ -252,6 +252,20 @@ Search radius and nearest-destination filtering
    accessibility, 400–1500 m is typical; for bicycle analyses, 3000–5000 m
    is more appropriate.
 
+.. py:data:: snap_distance_cutoff
+
+   :Type: ``float``
+   :Default: ``250``
+
+   Maximum straight-line distance (network CRS units) a point may lie
+   from the network to be snapped. Points farther than this are
+   **dropped with a logged warning** listing the worst offenders —
+   far snaps usually mean stray geocodes or points outside a clipped
+   network, and silently attaching them distorts results. Applies to
+   origins, destinations, observers and obstacles. Set ``0`` to snap
+   everything (pre-v2.11 behavior). Every layer load also logs its
+   snap-distance distribution (median / p95 / max).
+
 .. py:data:: use_nearest_destination
 
    :Type: ``bool``
@@ -587,15 +601,43 @@ method. Both flow engines honor the same detour envelope.
 
 .. py:data:: flow_detour_mode
 
-   :Type: ``one of "ratio" | "buffer" | "min"``
+   :Type: ``one of "ratio" | "buffer" | "min" | "power"``
    :Default: ``"ratio"``
 
    How to compute the detour envelope: ``"ratio"`` uses
    ``flow_detour_ratio`` alone, ``"buffer"`` uses ``flow_detour_buffer``
-   alone, ``"min"`` uses the tighter of the two. ``"min"`` is
-   recommended for realistic pedestrian modeling — the buffer prevents
-   absurd long detours for very short trips, and the ratio prevents
-   proportionally sensible detours from being clipped on long trips.
+   alone, ``"min"`` uses the tighter of the two, and ``"power"``
+   sets the allowed *excess* to a sub-linear power of the shortest
+   cost: ``budget = d + gamma * d^alpha``. In ``"power"`` mode the
+   *relative* detour tolerance declines smoothly with trip length
+   while the absolute slack keeps growing — the shape observed in GPS
+   route-choice data, where short trips tolerate large percentage
+   detours and long trips only small ones. ``flow_detour_ratio`` and
+   ``flow_detour_buffer`` are inert in ``"power"`` mode.
+
+.. py:data:: flow_detour_power_gamma
+
+   :Type: ``float``
+   :Default: ``3.5``
+
+   Coefficient of the ``"power"`` detour envelope (units:
+   meters\ :sup:`1-alpha`). With the defaults (``gamma=3.5``,
+   ``alpha=0.55``) the allowed excess is ~44 m at a 100 m trip
+   (ratio 1.44), ~160 m at 1 km (1.16), and ~550 m at 10 km (1.055).
+   Both parameters are directly estimable from observed routes by
+   regressing log(route length − shortest length) on log(shortest
+   length); the defaults are plausible placeholders, not calibrated
+   values.
+
+.. py:data:: flow_detour_power_alpha
+
+   :Type: ``float``
+   :Default: ``0.55``
+
+   Exponent of the ``"power"`` detour envelope, in ``[0, 1]``.
+   ``1`` reproduces ratio-like behavior (excess grows linearly with
+   trip length), ``0`` reproduces buffer-like behavior (constant
+   excess); intermediate values interpolate.
 
 
 Flow — decay and trip-generation elasticity
@@ -713,12 +755,32 @@ destinations.
 
 .. py:data:: flow_route_enumeration_logistic_midpoint
 
-   :Type: ``float``
-   :Default: ``0.0``
+   :Type: ``float`` or ``"auto"``
+   :Default: ``"auto"`` (a fixed ``150.0`` before v2.8.1)
 
    Midpoint for the logistic path-choice penalty (when
-   ``flow_path_detour_penalty = "logistic"``). In the same units as
-   detour distance.
+   ``flow_path_detour_penalty = "logistic"``): the *excess* path cost
+   (beyond the OD pair's shortest cost) at which a route's split
+   weight falls to 0.5. Steepness is auto-derived as
+   ``ln(99)/midpoint``, so the weight is 0.99 at zero excess and 0.01
+   at twice the midpoint. A number applies one global midpoint in
+   cost units. ``"auto"`` derives a per-OD midpoint as
+   ``flow_route_penalty_midpoint_fraction`` × that pair's allowed
+   excess (detour budget − shortest cost), making the weight profile
+   identical at every trip length: 0.99 at the shortest path, 0.5 at
+   the fraction point, and — with fraction 0.5 — 0.01 exactly at the
+   detour-budget edge, so the soft penalty fades out right where
+   admissibility ends, for any ``flow_detour_mode``.
+
+.. py:data:: flow_route_penalty_midpoint_fraction
+
+   :Type: ``float``
+   :Default: ``0.5``
+
+   The per-OD midpoint fraction (kappa) used when
+   ``flow_route_enumeration_logistic_midpoint = "auto"``. Smaller
+   values concentrate volume more sharply on near-shortest routes;
+   larger values spread it further into the detour envelope.
 
 
 Flow — origin, destination, and directional weighting
@@ -1053,6 +1115,110 @@ obstacles) apply exactly as in the other engines;
    pairs), scipy is too old, or the solver fails/times out, the run
    falls back to greedy with a logged warning and records the
    fallback in the summary output.
+
+
+Clusters (RunClusters)
+----------------------
+
+.. py:data:: cluster_radius
+
+   :Type: ``float``
+   :Default: ``100``
+
+   Maximum network distance (geometric length, network CRS units)
+   from each member to at least one other member of the same cluster.
+
+.. py:data:: cluster_min_points
+
+   :Type: ``int``
+   :Default: ``10``
+
+   Minimum number of points per cluster (the Rhino toolbox's
+   MinClusterSize).
+
+.. py:data:: cluster_min_weight
+
+   :Type: ``float``
+   :Default: ``0``
+
+   Minimum sum of member weights (``origin_weight_column``) per
+   cluster; 0 disables the criterion. Combined with
+   ``cluster_min_points`` as AND — both must hold.
+
+
+Detours (RunDetours)
+--------------------
+
+.. py:data:: detour_mode
+
+   :Type: ``one of "audit" | "od"``
+   :Default: ``"audit"``
+
+   ``"audit"`` pairs every network node (plus segment midpoints) with
+   every other within the radius — a wholesale permeability audit with
+   no input files. ``"od"`` evaluates origins_file × destinations_file
+   pairs instead.
+
+.. py:data:: detour_pair_radius
+
+   :Type: ``float``
+   :Default: ``150``
+
+   Maximum straight-line separation (network CRS units) for a pair to
+   be considered at all.
+
+.. py:data:: detour_circuity_threshold
+
+   :Type: ``float``
+   :Default: ``3.0``
+
+   A pair is flagged when network distance exceeds this multiple of the
+   straight-line distance.
+
+.. py:data:: detour_network_cutoff
+
+   :Type: ``float``
+   :Default: ``25``
+
+   Network searches stop at this multiple of a pair's straight-line
+   distance; pairs not reached by then are reported ``unreachable``.
+
+.. py:data:: detour_include_midpoints
+
+   :Type: ``bool``
+   :Default: ``True``
+
+   Audit mode: include the midpoint of every segment as a candidate
+   point, so mid-block connection gaps on long blocks are detected.
+
+.. py:data:: detour_output_all_pairs
+
+   :Type: ``bool``
+   :Default: ``False``
+
+   True writes every candidate pair with its circuity (useful for
+   mapping the full circuity distribution); False writes flagged pairs
+   only.
+
+.. py:data:: flow_detour_scan
+
+   :Type: ``bool``
+   :Default: ``False``
+
+   During a k_alternatives ``RunFlow()``, scan every enumerated route
+   for within-route detours (along-route separation >
+   ``detour_circuity_threshold`` × straight-line, within
+   ``detour_pair_radius``) and write the deduped, flow-weighted pair
+   lines to ``<name>_detour_scan.*`` in the flow output folder. See
+   :doc:`run_detours`.
+
+.. py:data:: detour_study_area_file
+
+   :Type: ``str | None``
+   :Default: ``None``
+
+   Optional polygon file; audit-mode candidate points are clipped to
+   it.
 
 
 Batch composite output

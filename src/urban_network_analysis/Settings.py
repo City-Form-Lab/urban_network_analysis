@@ -68,16 +68,23 @@ class Settings:
 
     default_cost: float = 1.0
 
+    # Points snapping farther than this from the network (straight-line,
+    # network CRS units) are DROPPED with a logged warning — far snaps
+    # usually mean stray geocodes or points outside a clipped network,
+    # and silently attaching them distorts results. 0 disables the
+    # cutoff (snap everything, pre-v2.11 behavior).
+    snap_distance_cutoff: float = 250.0
+
     use_nearest_destination: bool = False  # Define if only a single nearest destination should be used for each origin, default=false
-    search_radius: int = 1500
+    search_radius: float = 1500.0
 
     clasters: int = 1 # Define the number of clusters to use for parallel processing. If 1, no clustering is applied.
     cluster_parallel: bool = False  # If True, process clusters in parallel during centrality
     cluster_workers: int = 1       # Maximum cluster workers when parallel cluster processing is enabled
 
     gravity_beta: float = 0.001 # Distance decay rate (exponential decay's β; logistic auto-derived k = ln(99) / midpoint)
-    gravity_logistic_midpoint: int = 500
-    gravity_plateau: int = 0 # Optionally define a "flat" plateau network radius around each origin point, inside which no distance decay is applied.
+    gravity_logistic_midpoint: float = 500.0
+    gravity_plateau: float = 0.0 # Optionally define a "flat" plateau network radius around each origin point, inside which no distance decay is applied.
     gravity_decay_constant: float = math.log(99)  # standard logistic convention: ln(99)/midpoint puts the 1%/99% endpoints at d=±midpoint
 
 
@@ -87,11 +94,11 @@ class Settings:
     ##——— ADDITIONAL OPTIONAL IMPEDANCE FACTORS———
 
     elevation: bool = False  # Define if moving up in elevation should add additional incremental distance penalties
-    elevation_penalty: int = 4 # Define the numeric magnitude of the elevation penalty: how many distance units are added per each vertical unit of elevation gain.
+    elevation_penalty: float = 4.0 # Define the numeric magnitude of the elevation penalty: how many distance units are added per each vertical unit of elevation gain.
 
     turns: bool = False # Define if turns along the route should add additional incremental distance penalties
-    turn_threshold: int = 45  # Define an angle (in degrees) that constitutes a turn, measured at a node where two or more network edges meet, e.g. 45.
-    turn_penalty: int = 32 # Define the numeric magnitude of the turn penalty: how many distance units are added per each turn
+    turn_threshold: float = 45.0  # Define an angle (in degrees) that constitutes a turn, measured at a node where two or more network edges meet, e.g. 45.
+    turn_penalty: float = 32.0 # Define the numeric magnitude of the turn penalty: how many distance units are added per each turn
 
     ##——— OUTPUT OPTIONS———
 
@@ -133,7 +140,17 @@ class Settings:
 
     flow_detour_ratio: float = 1.05           # Maximum path length as a ratio of the shortest path (1.05 = 5% detour allowed)
     flow_detour_buffer: float = 100.0           # Maximum extra distance allowed for alternative paths (in same units as network distances, e.g. meters)
-    flow_detour_mode: Literal["ratio", "buffer", "min"] = "ratio"
+    # Detour budget rule per OD pair (shortest cost d):
+    #   "ratio"  — budget = d * flow_detour_ratio
+    #   "buffer" — budget = d + flow_detour_buffer
+    #   "min"    — the tighter of the two
+    #   "power"  — budget = d + gamma * d**alpha  (sub-linear excess:
+    #              relative detour tolerance declines with trip length,
+    #              matching observed GPS route-choice behavior; ratio and
+    #              buffer settings are inert in this mode)
+    flow_detour_mode: Literal["ratio", "buffer", "min", "power"] = "ratio"
+    flow_detour_power_gamma: float = 3.5      # "power" mode coefficient (units: meters^(1-alpha))
+    flow_detour_power_alpha: float = 0.55     # "power" mode exponent in [0, 1]; 1 ~ ratio-like, 0 ~ buffer-like
 
     # =========================================================
     # v2.4.3: DECAY MODEL FOR TRIP GENERATION
@@ -203,7 +220,20 @@ class Settings:
 
     # Decouple path-penalty decay from OD-level gravity decay.
     flow_route_enumeration_beta: float = 0.0
-    flow_route_enumeration_logistic_midpoint: float = 150.0
+    # Logistic path-penalty midpoint: the EXCESS path cost (beyond the
+    # OD pair's shortest cost) at which a route's split weight = 0.5;
+    # steepness is auto-derived as ln(99)/midpoint. Either:
+    #   a number — one global midpoint in cost units (pre-v2.8.1 default
+    #              was 150.0), or
+    #   "auto"   — (default) per-OD midpoint = flow_route_penalty_midpoint_fraction
+    #              x that pair's allowed excess (budget - shortest cost),
+    #              so the weight profile is identical at every trip
+    #              length: 0.99 at the shortest path, 0.5 at the fraction
+    #              point, and (with fraction 0.5) exactly 0.01 at the
+    #              detour-budget edge — the soft penalty fades out right
+    #              where admissibility ends, for any flow_detour_mode.
+    flow_route_enumeration_logistic_midpoint: float | str = "auto"
+    flow_route_penalty_midpoint_fraction: float = 0.5  # kappa, used when midpoint = "auto"
 
     flow_origin_weights: bool = True          # Scale contributions by origin weight
     flow_destination_weights: bool = True     # Use destination weights in gravity-based trip probability (Huff model)
@@ -348,6 +378,46 @@ class Settings:
     fa_existing_facilities_column: str | None = None      # truthy column on candidates layer; None/blank = no existing facilities
     fa_solver: Literal["greedy", "exact"] = "greedy"
 
+    ##——— DETOURS (Tool: Detours, via RunDetours) ———
+    # Finds point pairs whose shortest network route is much longer than
+    # the straight line between them, and outputs a straight LineString
+    # per flagged pair (candidate crosswalks / through-block links).
+    # detour_mode="od" evaluates origins_file x destinations_file
+    # pairs; detour_mode="audit" (default) ignores those files and runs
+    # a wholesale network-permeability audit: every network node (plus
+    # segment midpoints) is paired with every other within
+    # detour_pair_radius. All distances are in the network's native
+    # units ("d" columns = distance).
+    detour_mode: Literal["audit", "od"] = "audit"
+    detour_pair_radius: float = 150.0         # max straight-line separation for candidate pairs
+    detour_circuity_threshold: float = 3.0    # flag when network_d / euclid_d exceeds this (X)
+    detour_network_cutoff: float = 25.0       # stop network searches beyond cutoff x euclid_d (pair reported unreachable)
+    detour_include_midpoints: bool = True     # audit mode: include segment midpoints as candidate points
+    detour_output_all_pairs: bool = False     # True = write every candidate pair with its circuity; False = flagged pairs only
+    detour_study_area_file: str | None = None # optional polygon file; audit candidate points are clipped to it
+    # Route-chain detour scan (k_alternatives flow runs only): after the
+    # flow run, every enumerated route is scanned for point pairs (its
+    # own nodes and segment midpoints) whose ALONG-ROUTE separation
+    # exceeds detour_circuity_threshold x their straight-line distance
+    # within detour_pair_radius. Each unique pair is written ONCE with
+    # n_routes / n_od_pairs / total_flow aggregated across all routes
+    # exhibiting it, so detour locations rank by how much predicted
+    # demand suffers them (total_flow is the headline column).
+    flow_detour_scan: bool = False
+
+    ##——— CLUSTERS (Tool: Clusters, via RunClusters) ———
+    # Network single-linkage clustering of the ORIGINS layer: a point
+    # joins a cluster when it is within cluster_radius NETWORK distance
+    # (geometric length, regardless of network_weight_column) of at
+    # least one other member. A cluster is kept when it satisfies BOTH
+    # active criteria: at least cluster_min_points members AND, when
+    # cluster_min_weight > 0, at least that sum of point weights
+    # (origin_weight_column). Unrelated to Topology.BuildClusters,
+    # which is an internal thread-partitioning device.
+    cluster_radius: float = 100.0      # max network distance to the nearest other member
+    cluster_min_points: int = 10       # min number of points per cluster (Rhino MinClusterSize)
+    cluster_min_weight: float = 0.0    # min SUM of member weights; 0 = criterion off
+
     ##——— BATCH COMPOSITE OUTPUT (Tool: BatchCompositor) ———
     # When RunBatch runs several rows against a shared origins layer, these
     # settings ask UNA to also assemble a single joint output file with one
@@ -390,6 +460,9 @@ class Settings:
 
         valid_fields = {f.name: f for f in _dc.fields(self)}
         for key, raw in row.items():
+            # Tolerate stray whitespace / line breaks in CSV headers
+            # (easily introduced when editing pairing tables by hand).
+            key = str(key).strip()
             if key not in valid_fields:
                 continue
             if raw is None or str(raw).strip() in ('', 'nan', 'NaN', 'NaT'):
@@ -410,8 +483,10 @@ class Settings:
                 elif default is not _dc.MISSING and isinstance(default, bool):
                     s = str(raw).strip().lower()
                     value = s in ('true', 't', '1', 'yes', 'y')
-                elif key == 'flow_gravity_cap':
-                    # Accepts a number or a percentile string ("p95", "max").
+                elif key in ('flow_gravity_cap',
+                             'flow_route_enumeration_logistic_midpoint'):
+                    # Dual-type fields: a number, or a string mode
+                    # ("p95"/"max" for the cap, "auto" for the midpoint).
                     s = str(raw).strip()
                     try:
                         value = float(s)
@@ -617,6 +692,31 @@ class Settings:
         if buf < 0.0:
             errors.append(f"flow_detour_buffer must be >= 0, got {buf}")
 
+        gamma = float(self.flow_detour_power_gamma)
+        alpha = float(self.flow_detour_power_alpha)
+        if gamma < 0.0:
+            errors.append(f"flow_detour_power_gamma must be >= 0, got {gamma}")
+        if not (0.0 <= alpha <= 1.0):
+            errors.append(f"flow_detour_power_alpha must be in [0, 1], got {alpha}")
+
+        mp = self.flow_route_enumeration_logistic_midpoint
+        if isinstance(mp, str):
+            if mp.strip().lower() != "auto":
+                errors.append(
+                    "flow_route_enumeration_logistic_midpoint must be a "
+                    f"positive number or 'auto', got {mp!r}"
+                )
+            kappa = float(self.flow_route_penalty_midpoint_fraction)
+            if kappa <= 0.0:
+                errors.append(
+                    "flow_route_enumeration_logistic_midpoint='auto' requires "
+                    f"flow_route_penalty_midpoint_fraction > 0, got {kappa}"
+                )
+        elif float(mp) < 0.0:
+            errors.append(
+                f"flow_route_enumeration_logistic_midpoint must be >= 0, got {mp}"
+            )
+
         if (self.flow_decay
                 and self.flow_decay_method == 'closest'
                 and self.flow_decay_curve == 'logistic'):
@@ -647,6 +747,37 @@ class Settings:
                 f"flow_od_batch_size must be >= 0 (0 = one pass over every "
                 f"origin), got {self.flow_od_batch_size}."
             )
+        if float(self.snap_distance_cutoff) < 0.0:
+            errors.append(
+                f"snap_distance_cutoff must be >= 0 (0 = disabled), got "
+                f"{self.snap_distance_cutoff}")
+
+        # Clusters tool.
+        if float(self.cluster_radius) <= 0.0:
+            errors.append(
+                f"cluster_radius must be > 0, got {self.cluster_radius}")
+        if int(self.cluster_min_points) < 1:
+            errors.append(
+                f"cluster_min_points must be >= 1, got {self.cluster_min_points}")
+        if float(self.cluster_min_weight) < 0.0:
+            errors.append(
+                f"cluster_min_weight must be >= 0, got {self.cluster_min_weight}")
+
+        # Detours tool.
+        if float(self.detour_pair_radius) <= 0.0:
+            errors.append(
+                f"detour_pair_radius must be > 0, got {self.detour_pair_radius}")
+        if float(self.detour_circuity_threshold) <= 1.0:
+            errors.append(
+                f"detour_circuity_threshold must be > 1 (network routes are "
+                f"never shorter than straight lines), got "
+                f"{self.detour_circuity_threshold}")
+        if float(self.detour_network_cutoff) <= float(self.detour_circuity_threshold):
+            errors.append(
+                f"detour_network_cutoff ({self.detour_network_cutoff}) must "
+                f"exceed detour_circuity_threshold "
+                f"({self.detour_circuity_threshold}) — the search must reach "
+                f"at least as far as the flagging threshold.")
 
         k_new = int(self.flow_k_nearest_destinations)
         k_old = int(self.flow_max_destinations_per_origin)

@@ -259,9 +259,13 @@ def integrated_scope_access(
     gravity_growth_rate,
     knn_decay,
     knn_weights,
-    cutoff
+    cutoff,
+    exclude_self,
 ):
-    """Calculate reach, gravity, and KNN accessibility for all origins."""
+    """Calculate reach, gravity, and KNN accessibility for all origins.
+
+    exclude_self: origins and destinations are the SAME layer — origin
+    o_pos never counts destination o_pos (self-access)."""
 
     o_count = o_terminal_idxs.shape[0]
     n_count = adjacency_pointer.shape[0] - 1
@@ -292,6 +296,9 @@ def integrated_scope_access(
             d_terminal_weights,
             d_count,
         )
+
+        if exclude_self and o_pos < d_distance.shape[0]:
+            d_distance[o_pos] = np.inf
 
         reach[o_pos], gravity_exponential[o_pos], gravity_logistic[o_pos], knn_access[o_pos] = reach_gravity_knn_access(
             d_distance=d_distance,
@@ -376,7 +383,7 @@ class AccessibilityWElevation(Base):
                 self.d_terminal_weights,
             )
 
-        def o_access(self, o_idx, settings, d_weights):
+        def o_access(self, o_idx, settings, d_weights, exclude_self=False):
             """Calculate reach, gravity, and KNN accessibility metrics."""
             return integrated_scope_access(
                 o_terminal_idxs=self.o_terminal_idxs,
@@ -395,6 +402,7 @@ class AccessibilityWElevation(Base):
                 knn_decay=settings.knn_decay,
                 knn_weights=settings.knn_weights,
                 cutoff=settings.search_radius,
+                exclude_self=exclude_self,
             )
     
     # Minimal element list for node data storage
@@ -657,6 +665,7 @@ class AccessibilityWElevation(Base):
             o_idx=None,
             settings=settings,
             d_weights=d_weights,
+            exclude_self=bool(getattr(self.topology, "same_origins_destinations", False)),
         )
         
         if settings.calculate_reach:

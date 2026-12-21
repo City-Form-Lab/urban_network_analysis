@@ -120,6 +120,7 @@ class Topology:
     network : Network = None
 
     origins : AccessPoints = None
+    same_origins_destinations : bool = False
     destinations : AccessPoints = None
 
     # v2.4.4 — new point object types.
@@ -230,7 +231,11 @@ class Topology:
             if bad.any():
                 n_bad = int(bad.sum())
                 bad_rows = np.where(bad)[0][:10].tolist()
-                weights = np.where(bad, self.network.lengths, weights)
+                # Floor the fallback at 0.01: a DEGENERATE geometry
+                # (zero length) would otherwise re-introduce the very
+                # zero cost this guard removes.
+                weights = np.where(
+                    bad, np.maximum(self.network.lengths, 0.01), weights)
                 self.logger.log(
                     "Network added",
                     f"WARNING: network_weight_column '{network_cost}' has "
@@ -273,6 +278,7 @@ class Topology:
         self.origins = self.BuildAccessPoints(
             source_file, cost_attribute, default_cost, uid_attribute,
             label="Origins", group_id_attribute=group_id_attribute,
+            snap_cutoff=float(settings.snap_distance_cutoff),
         )
         # Cluster assignments are derived from the loaded layers — a fresh
         # origins object has no clasters_byId, so any previously built
@@ -292,7 +298,19 @@ class Topology:
 
         if not os.path.isfile(source_file):
             raise FileNotFoundError(f"Destinations file not found: {source_file}")
-        self.destinations = self.BuildAccessPoints(source_file, cost_attribute, default_cost, uid_attribute, label="Destinations")
+        self.destinations = self.BuildAccessPoints(source_file, cost_attribute, default_cost, uid_attribute, label="Destinations", snap_cutoff=float(settings.snap_distance_cutoff))
+        # Self-pair detection: when origins and destinations come from
+        # the SAME file, origin row i and destination row i are the
+        # same physical point. Engines use this to exclude self-trips
+        # and self-access unconditionally.
+        self.same_origins_destinations = (
+            str(settings.destinations_file or "").strip()
+            == str(settings.origins_file or "").strip())
+        if self.same_origins_destinations:
+            self.logger.log("Destinations added",
+                            "Origins and destinations are the SAME layer — "
+                            "self-pairs (each point to itself) are excluded "
+                            "from all flow and accessibility results.", v=1)
         # Fresh destinations invalidate previously built clusters (see
         # AddOrigins) — force a rebuild on the next clustered run.
         self.has_clusters = False
@@ -398,6 +416,7 @@ class Topology:
         self.observer_points = self.BuildAccessPoints(
             source_file, cost_attribute="Count", default_cost=1,
             uid_attribute=uid_attribute, label="Observer points",
+            snap_cutoff=float(settings.snap_distance_cutoff),
         )
         # Resolve snap target.  For "node" mode, pick whichever of the
         # host edge's two endpoints is closest to the observer point.
@@ -489,6 +508,7 @@ class Topology:
         self.obstacles = self.BuildAccessPoints(
             source_file, cost_attribute=penalty_col, default_cost=0,
             uid_attribute=uid_attribute, label="Obstacle points",
+            snap_cutoff=float(settings.snap_distance_cutoff),
         )
         self.obstacles.snap_to   = snap_to
         self.obstacles.direction = directions
@@ -762,7 +782,7 @@ class Topology:
             store_zero_penalties=store_zero_penalties,
         )
 
-    def BuildAccessPoints(self, source_file : str, cost_attribute: str = "Count", default_cost: float = 1, uid_attribute: str = None, label: str = "Access points", group_id_attribute: str = None) -> AccessPoints:
+    def BuildAccessPoints(self, source_file : str, cost_attribute: str = "Count", default_cost: float = 1, uid_attribute: str = None, label: str = "Access points", group_id_attribute: str = None, snap_cutoff: float = 0.0) -> AccessPoints:
 
 
         """
@@ -951,6 +971,57 @@ class Topology:
             pt.nearest_edge_id = edge_ilocs
 
             executer.shutdown(wait=True)
+
+            # ── snap-distance diagnostics + cutoff ─────────────────
+            snap_d = shapely.distance(
+                np.asarray(pt.geometry.values),
+                np.asarray(pt.nearest_edge_point))
+            if len(snap_d):
+                self.logger.log(
+                    'Build AccessPoints',
+                    f"{label} snap distances: median "
+                    f"{np.median(snap_d):.1f}, p95 "
+                    f"{np.percentile(snap_d, 95):.1f}, max "
+                    f"{snap_d.max():.1f} (network CRS units).", v=1)
+            if snap_cutoff and snap_cutoff > 0:
+                far = snap_d > snap_cutoff
+                if far.any():
+                    n_far = int(far.sum())
+                    worst_idx = np.argsort(-snap_d)[:min(10, n_far)]
+                    worst = [(int(i) if pt.uid is None else pt.uid[i],
+                              round(float(snap_d[i]), 1))
+                             for i in worst_idx if far[i]]
+                    self.logger.log(
+                        'Build AccessPoints',
+                        f"WARNING: {n_far} of {len(snap_d)} {label} "
+                        f"point(s) snap farther than "
+                        f"snap_distance_cutoff={snap_cutoff:g} and are "
+                        f"DROPPED (worst: {worst}). Check for stray "
+                        f"geocodes or points outside a clipped "
+                        f"network; set snap_distance_cutoff=0 to snap "
+                        f"everything.", v=1)
+                    keep = ~far
+                    if not keep.any():
+                        raise ValueError(
+                            f"All {label} points snap farther than "
+                            f"snap_distance_cutoff={snap_cutoff:g} from "
+                            f"the network — wrong CRS or wrong network?")
+                    pt.geometry = pt.geometry[keep].reset_index(drop=True)
+                    pt.node_weight = pt.node_weight[keep]
+                    if pt.uid is not None:
+                        pt.uid = np.asarray(pt.uid)[keep]
+                    if pt.assigned_dest_id is not None:
+                        pt.assigned_dest_id = np.asarray(pt.assigned_dest_id)[keep]
+                    pt.nearest_edge_point = pt.nearest_edge_point[keep]
+                    pt.nearest_edge_id = pt.nearest_edge_id[keep]
+                    pt.edge_start_node = pt.edge_start_node[keep]
+                    pt.edge_end_node = pt.edge_end_node[keep]
+                    pt.weight_to_start = pt.weight_to_start[keep]
+                    pt.weight_to_end = pt.weight_to_end[keep]
+                    if getattr(pt, 'raw', None) is not None \
+                            and hasattr(pt.raw, '__len__') \
+                            and len(pt.raw) == len(snap_d):
+                        pt.raw = pt.raw[keep]
 
             self.logger.log('Build AccessPoints', f"Done", v=3)
 
@@ -2252,12 +2323,9 @@ class AccessPoints:
 
         self.clasters_byId = {}
 
-        # Assigned origin-destination routing. Origins store one group id
-        # per point; destinations store id -> positions and a mask of
-        # positions some origin actually names. None means all-pairs.
-        self.assigned_dest_id = None
-        self.id_to_dest_indices = None
-        self.paired_anywhere = None
+        self.assigned_dest_id = None  # origins: one group id per point; None means all-pairs
+        self.id_to_dest_indices = None  # destinations: id -> positions
+        self.paired_anywhere = None  # destinations: mask of positions some origin names
 
     @property
     def xy(self) -> np.ndarray:

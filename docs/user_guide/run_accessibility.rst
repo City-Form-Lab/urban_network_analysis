@@ -255,3 +255,12 @@ Next steps
 - :doc:`../tutorials/tutorial_2_accessibility` — nine-step walkthrough
   with worked numbers.
 - :doc:`../concepts/gravity_and_decay` — the math behind each metric.
+
+
+.. note::
+
+   **Self-access is always excluded.** When ``origins_file`` and
+   ``destinations_file`` are the same file, a point never counts
+   itself: Reach, Gravity and KNN at each origin are computed over
+   the OTHER points only. Two different files with identical content
+   are treated as different layers (identity = same file path).
