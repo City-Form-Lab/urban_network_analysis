@@ -570,6 +570,20 @@ Flow analysis — engine selection
    Both engines populate the same outputs, so everything downstream
    (exports, batch runs) works unchanged when switching.
 
+.. py:data:: flow_od_batch_size
+
+   :Type: ``int``
+   :Default: ``0``
+
+   How many *assigned* origin-destination pairs ``aggregate_flow`` 
+   processes at a time. ``0`` runs them all in one pass. 
+   A positive number splits the origins into 
+   groups of that size and adds the results together.
+   This only applies when both
+   :py:data:`origin_destination_id_column` and
+   :py:data:`destination_id_column` are set. 
+   ``k_alternatives`` ignores it. Negative values are rejected.
+
 
 Flow analysis — detour envelope and path enumeration
 ----------------------------------------------------
