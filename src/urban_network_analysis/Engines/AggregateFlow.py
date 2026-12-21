@@ -580,10 +580,11 @@ class AggregateFlow(Base):
         so node indices are [0, n_net) network, [n_net, n_net+n_dest)
         destinations, [n_net+n_dest, n_net+n_dest+n_orig) origins.
 
-        ``origin_index`` and ``dest_index`` select positions in the
-        loaded point layers, in virtual-node order. Defaults are every
-        point. ``_n_origins``, ``_n_destinations``, and
-        ``_first_origin_node`` describe this CSR, not the full layers.
+        ``origin_index`` and ``dest_index`` choose which loaded origins
+        and destinations to add, in the order they become virtual
+        nodes. Omit either list to include every point in that layer.
+        ``_n_origins``, ``_n_destinations``, and ``_first_origin_node``
+        then count the points in the graph just built.
         """
         net   = self.topology.network
         dest  = self.topology.destinations
