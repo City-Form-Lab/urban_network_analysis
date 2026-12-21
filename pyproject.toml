@@ -33,7 +33,6 @@ dependencies = [
     "numba",
     "scikit-learn",
     "psutil",
-    "pyarrow>=26.0.0",
 ]
 
 [project.urls]
