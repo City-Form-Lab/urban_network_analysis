@@ -111,6 +111,10 @@ class Settings:
 
     #output_folder_prefix: str = "Prefix_" # It is used in centrality export
     output_file_name: str = "Results"   # It is used in centrality export
+    output_log: bool = False  # write logger lines to <run output folder>/<output_file_name>_log.txt
+    # Cached by resolve_output_folder for the current Run* so the log file
+    # and the geojson/feather land in the same timestamped folder.
+    _run_output_folder: str | None = None
 
 
     ##——— FLOW SETTINGS———

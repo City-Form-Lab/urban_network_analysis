@@ -3,6 +3,15 @@ Changelog
 
 This page will track changes in future UNA releases.
 
+.. rubric:: Unreleased
+
+- **Assigned origin-destination routing for flow.** When
+  ``origin_destination_id_column`` and ``destination_id_column`` are
+  both set, ``RunFlow()`` on either engine routes each origin only to
+  destinations that share its id and sums those pairs into the usual
+  edge and node flow. When both are set, ``RunAccessibility()`` and 
+  ``RunODM()`` warn and still use every origin and destination.
+
 .. rubric:: v2.7.1
 
 - **Facility Allocation output columns renamed** to the familiar UNA

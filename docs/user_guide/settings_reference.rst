@@ -516,6 +516,18 @@ Output formats and paths
    Base filename for output files (extension added automatically).
    Change per run to keep outputs identifiable.
 
+.. py:data:: output_log
+
+   :Type: ``bool``
+   :Default: ``False``
+
+   When True, the timed logger lines that print to the terminal are also
+   written to ``<output_file_name>_log.txt`` in the same run folder as
+   the other outputs (the timestamped subfolder when
+   ``output_wStamp`` is True; otherwise ``output_folder`` itself). The
+   file is overwritten at the start of each ``Run*`` call and flushed
+   after every line. The terminal still prints as usual.
+
 
 Flow analysis — engine selection
 --------------------------------

@@ -361,6 +361,16 @@ Turn off the timestamp subfolder
 
 Useful for scripted pipelines where a fixed output path is required.
 
+Write the terminal log to a text file
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code-block:: python
+
+   una.settings.output_log = True    # <run folder>/<output_file_name>_log.txt
+
+Keeps the same lines in the terminal and in a durable file next to the
+other run outputs, flushed as the run proceeds.
+
 
 Debugging recipes
 -----------------
