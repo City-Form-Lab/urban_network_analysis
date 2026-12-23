@@ -1177,9 +1177,18 @@ class Flow(Base):
                 w_start += float(d_corr_start[d_pos])
                 w_end   += float(d_corr_end[d_pos])
             G.add_node(d_node, node_type="destination", d_pos=d_pos)
-            self._add_directed_connector(G, d_start, d_node, w_start, near_id, dir_bit=0)
+            # UNIDIRECTIONAL connectors INTO the virtual node (still
+            # approachable from both snap-edge endpoints).  No V → node
+            # arcs: no search here ever needs to leave a destination
+            # virtual node, and if the arcs exist the enumerator can
+            # thread a route THROUGH a foreign destination's virtual node
+            # across its snap edge — both connector arcs carry the snap
+            # edge's id, double-attributing that flow (fixed in v2.12.1).
+            self._add_directed_connector(G, d_start, d_node, w_start, near_id, dir_bit=0,
+                                         bidirectional=False)
             if d_end != d_start:
-                self._add_directed_connector(G, d_end, d_node, w_end, near_id, dir_bit=1)
+                self._add_directed_connector(G, d_end, d_node, w_end, near_id, dir_bit=1,
+                                             bidirectional=False)
 
         self._digraph = G
         self.logger.log(
