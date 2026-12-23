@@ -266,6 +266,13 @@ def test_composite_export_does_not_pin_later_run():
 
 def test_run_output_folder_not_serialized():
     stale = r"C:\stale\clusters_2020"
+    pin_field = Settings.__dataclass_fields__["_run_output_folder"]
+    if pin_field.metadata.get("serialize", True):
+        raise AssertionError(
+            "expected _run_output_folder metadata serialize=False, "
+            f"got {dict(pin_field.metadata)!r}"
+        )
+
     settings = Settings()
     settings._run_output_folder = stale
     dumped = settings.ToDict(compact=False)
@@ -275,6 +282,11 @@ def test_run_output_folder_not_serialized():
         )
     if "_version" not in dumped:
         raise AssertionError("ToDict dropped _version")
+    compact = settings.ToDict(compact=True)
+    if "_run_output_folder" in compact:
+        raise AssertionError(
+            f"compact ToDict persisted the pin: {compact.get('_run_output_folder')!r}"
+        )
 
     applied = Settings()
     applied._run_output_folder = stale

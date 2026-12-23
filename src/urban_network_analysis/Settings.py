@@ -23,6 +23,11 @@ def _json_dumps(data, indent: int = 2) -> str:
     return _NUMERIC_ARRAY_RE.sub(_inline, text)
 
 
+def _field_is_serialized(f) -> bool:
+    """True unless the dataclass field is marked metadata serialize=False."""
+    return bool(f.metadata.get("serialize", True))
+
+
 @dataclass
 class Settings:
 
@@ -120,7 +125,11 @@ class Settings:
     output_file_name: str = "Results"   # It is used in centrality export
     output_log: bool = False  # write logger lines to <run output folder>/<output_file_name>_log.txt
 
-    _run_output_folder: str | None = None
+    # Current-run output folder cache. Not a saved setting.
+    _run_output_folder: str | None = field(
+        default=None,
+        metadata={"serialize": False},
+    )
 
 
     ##——— FLOW SETTINGS———
@@ -462,9 +471,9 @@ class Settings:
             # Tolerate stray whitespace / line breaks in CSV headers
             # (easily introduced when editing pairing tables by hand).
             key = str(key).strip()
-            if key == "_run_output_folder":  # A pairing column with this name will not revive a previous run's output folder.
-                continue
             if key not in valid_fields:
+                continue
+            if not _field_is_serialized(valid_fields[key]):
                 continue
             if raw is None or str(raw).strip() in ('', 'nan', 'NaN', 'NaT'):
                 continue
@@ -515,7 +524,7 @@ class Settings:
             if key not in valid_fields:
                 print(f"Warning: '{key}' from file is not a recognized Settings attribute (skipping)")
                 continue
-            if key == "_run_output_folder":
+            if not _field_is_serialized(self.__dataclass_fields__[key]):
                 continue
             if key == 'knn_weights' and isinstance(value, str):
                 try:
@@ -816,7 +825,7 @@ class Settings:
         _defaults = Settings()
         result = {}
         for f in _dc.fields(self):
-            if f.name == "_run_output_folder":
+            if not _field_is_serialized(f):
                 continue
             val = getattr(self, f.name)
             default = getattr(_defaults, f.name)
