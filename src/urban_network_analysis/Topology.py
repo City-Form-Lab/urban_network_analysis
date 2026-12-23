@@ -266,10 +266,10 @@ class Topology:
 
         # source_file : str, cost_attribute: str = "Count", default_cost: float = 1, uid_attribute: str = None
         source_file = os.path.join(settings.data_folder, settings.origins_file)
-        cost_attribute = settings.origin_weight_column if hasattr(settings, 'origin_weight_column') else "Count"
-        default_cost = settings.default_cost if hasattr(settings, 'default_cost') else 1
-        uid_attribute = settings.origin_uid_column if hasattr(settings, 'origin_uid_column') else None
-        group_id_attribute = (getattr(settings, "origin_destination_id_column", None) or "").strip() or None
+        cost_attribute = settings.origin_weight_column
+        default_cost = settings.default_cost
+        uid_attribute = settings.origin_uid_column
+        group_id_attribute = (settings.origin_destination_id_column or "").strip() or None
 
         # self.logger.log('Add origins', f"Adding origins from source {source_file} with cost attribute '{cost_attribute}' and default cost {default_cost}.", v=2)
 
@@ -292,9 +292,9 @@ class Topology:
     def AddDestinations(self, settings: Settings):
 
         source_file = os.path.join(settings.data_folder, settings.destinations_file)
-        cost_attribute = settings.destination_weight_column if hasattr(settings, 'destination_weight_column') else "Count"
-        default_cost = settings.default_cost if hasattr(settings, 'default_cost') else 1
-        uid_attribute = settings.destination_id_column if hasattr(settings, 'destination_id_column') else None
+        cost_attribute = settings.destination_weight_column
+        default_cost = settings.default_cost
+        uid_attribute = settings.destination_id_column
 
         if not os.path.isfile(source_file):
             raise FileNotFoundError(f"Destinations file not found: {source_file}")
@@ -330,8 +330,8 @@ class Topology:
         if self.origins is None or self.destinations is None:
             return
 
-        ord_col = (getattr(settings, "origin_destination_id_column", None) or "").strip()
-        dst_col = (getattr(settings, "destination_id_column", None) or "").strip()
+        ord_col = (settings.origin_destination_id_column or "").strip()
+        dst_col = (settings.destination_id_column or "").strip()
         if not (ord_col and dst_col):
             self.destinations.id_to_dest_indices = None
             self.destinations.paired_anywhere = None
