@@ -3,6 +3,15 @@ Changelog
 
 This page will track changes in future UNA releases.
 
+.. rubric:: v2.12.2
+
+- **Critical log messages are no longer silenced at verbosity 0.**
+  Messages logged at level ``v=0`` (Flow task errors, NaN origin/
+  destination weight warnings) were suppressed when ``verbosity=0``,
+  so a silenced run could hit errors and print nothing. ``v=0`` now
+  means "always print"; verbosity 1 and 2 behavior is unchanged.
+  (Reported by @cammyt5 in PR #3.)
+
 .. rubric:: v2.12.1
 
 - **Pass-through destination attribution fix (both flow engines).**
