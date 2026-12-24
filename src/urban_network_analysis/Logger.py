@@ -9,9 +9,13 @@ class Logger():
     """
 
     verbosity levels:
-        0: no output   
-        1: only major events (default)
+        0: critical messages only (v=0: errors, data warnings)
+        1: major events (default)
         2: major events + details
+
+    A message's ``v`` is the minimum verbosity at which it prints;
+    ``v=0`` messages always print — they flag conditions the user
+    must see (task errors, NaN weights), even in silenced runs.
 
     """
 
@@ -73,7 +77,7 @@ class Logger():
 
 
             #self.log_df = pd.concat([self.log_df, pd.DataFrame(log_entry)] ,ignore_index=True)
-            if self.verbosity > 0 and self.verbosity >= v:
+            if v == 0 or (self.verbosity > 0 and self.verbosity >= v):
                 line = (
                     f"{self.total_time/1e9:10.4f} | "
                     f"{time_elapsed/1e9:15.6f} | "
