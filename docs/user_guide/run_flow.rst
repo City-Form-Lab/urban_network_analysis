@@ -58,8 +58,8 @@ Choosing an engine
        Turn-aware routing supported since 2.6.0 (line-graph search
        space; see :doc:`../concepts/aggregate_flow`).
      - Large and state-wide runs; whenever flow should spread over the
-       complete envelope of viable streets. Assigned routing and
-       route-alternatives export not supported.
+       complete envelope of viable streets. Assigned routing is
+       supported. Route-alternatives export is not.
    * - ``"k_alternatives"``
      - Enumerates up to *K* discrete alternative paths per OD pair
        (Plateau's penalty method) and splits the trip among them.
@@ -169,7 +169,11 @@ routing decisions. See :doc:`observers_obstacles`.
 :py:data:`settings_reference:origin_destination_id_column` and
 :py:data:`settings_reference:destination_id_column` are set, each origin
 routes only to destinations whose ID matches — useful for scenarios
-like "route each school only to bus stops in the same district."
+like "route each school only to bus stops in the same district." Both
+flow engines do this, and the exported edge and node flow is the sum
+of those pairs. The same two fields can be columns in a batch pairing
+file. ``RunAccessibility()`` and ``RunODM()`` warn and still use every
+origin and destination.
 
 
 What gets exported

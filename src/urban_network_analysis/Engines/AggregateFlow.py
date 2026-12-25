@@ -459,10 +459,29 @@ class AggregateFlow(Base):
         """Resolve Settings into a flat runtime-params dict.
 
         Only the fields this engine actually reads are returned — it
-        does not enumerate k alternatives, support assigned routing, or
-        emit per-route/debug-print records, so those Settings fields
-        (and their cross-checks) are Flow's concern, not this engine's.
+        does not enumerate k alternatives or emit per-route records.
+        Assigned routing uses the same origin/destination id index as
+        the k-alternatives engine.
         """
+        ord_col = (s.origin_destination_id_column or "").strip()
+        dst_col = (s.destination_id_column or "").strip()
+        assigned_routing = bool(ord_col and dst_col)
+        if assigned_routing:
+            if getattr(self.topology.origins, "assigned_dest_id", None) is None:
+                raise RuntimeError(
+                    "origin_destination_id_column is set but the topology "
+                    "was built without it.  Rebuild the topology after "
+                    "setting origin_destination_id_column (or delete the "
+                    "topology cache)."
+                )
+            if getattr(self.topology.destinations, "id_to_dest_indices", None) is None:
+                raise RuntimeError(
+                    "destination_id_column is set but the topology was "
+                    "built without it.  Rebuild the topology after "
+                    "setting destination_id_column (or delete the "
+                    "topology cache)."
+                )
+
         ratio        = float(s.flow_detour_ratio)
         buffer       = float(s.flow_detour_buffer)
         mode         = str(s.flow_detour_mode).strip().lower()
@@ -613,6 +632,7 @@ class AggregateFlow(Base):
             elevation         = bool(s.elevation),
             elevation_penalty = float(s.elevation_penalty),
             compute_node_flow = bool(s.flow_compute_node_flow),
+            assigned_routing  = assigned_routing,
         )
 
     # ──────────────────────────────────────────────────────────────────
@@ -630,16 +650,36 @@ class AggregateFlow(Base):
             elif weight < G[virtual_node][net_node]["weight"]:
                 G[virtual_node][net_node].update(weight=weight, id=edge_id, dir=dir_bit)
 
-    def _build_digraph(self, elevation=False, elevation_penalty=4.0):
+    def _build_digraph(self, elevation=False, elevation_penalty=4.0,
+                       origin_index=None, dest_index=None):
         """Network arcs + destination virtual nodes + origin virtual
         nodes, all in one DiGraph. Origins are added AFTER destinations
         so node indices are [0, n_net) network, [n_net, n_net+n_dest)
-        destinations, [n_net+n_dest, n_net+n_dest+n_orig) origins."""
+        destinations, [n_net+n_dest, n_net+n_dest+n_orig) origins.
+
+        ``origin_index`` and ``dest_index`` choose which loaded origins
+        and destinations to add, in the order they become virtual
+        nodes. Omit either list to include every point in that layer.
+        ``_n_origins``, ``_n_destinations``, and ``_first_origin_node``
+        then count the points in the graph just built.
+        """
         net   = self.topology.network
         dest  = self.topology.destinations
         orig  = self.topology.origins
         n_net  = self._n_network_nodes
-        n_dest = self._n_destinations
+        if origin_index is None:
+            origin_index = np.arange(len(orig.node_weight), dtype=np.int64)
+        else:
+            origin_index = np.asarray(origin_index, dtype=np.int64)
+        if dest_index is None:
+            dest_index = np.arange(len(dest.node_weight), dtype=np.int64)
+        else:
+            dest_index = np.asarray(dest_index, dtype=np.int64)
+        n_dest = int(dest_index.shape[0])
+        n_orig = int(origin_index.shape[0])
+        self._n_destinations = n_dest
+        self._n_origins = n_orig
+        self._first_origin_node = n_net + n_dest
         has_z    = (net.z is not None) and elevation
         z_values = net.z if has_z else None
 
@@ -681,8 +721,9 @@ class AggregateFlow(Base):
         d_corr_start, d_corr_end = self.topology.get_partial_edge_corrections(
             dest, for_origins=False
         )
-        for d_pos in range(n_dest):
-            d_node  = n_net + d_pos
+        for local_d, d_pos in enumerate(dest_index):
+            d_pos   = int(d_pos)
+            d_node  = n_net + local_d
             d_start = int(dest.edge_start_node[d_pos])
             d_end   = int(dest.edge_end_node[d_pos])
             near_id = int(dest.nearest_edge_id[d_pos])
@@ -704,16 +745,13 @@ class AggregateFlow(Base):
         # origin from wandering INTO another origin's virtual node
         # (which would happen with bidirectional=True in a batch where
         # multiple origin virtual nodes coexist in the CSR).
-        n_orig = int(len(orig.node_weight))
-        self._n_origins         = n_orig
-        self._first_origin_node = n_net + n_dest   # index of first V_o
-
         o_corr_start, o_corr_end = self.topology.get_partial_edge_corrections(
             orig, for_origins=True
         )
 
-        for o_pos in range(n_orig):
-            o_node  = self._first_origin_node + o_pos
+        for local_o, o_pos in enumerate(origin_index):
+            o_pos   = int(o_pos)
+            o_node  = self._first_origin_node + local_o
             o_start = int(orig.edge_start_node[o_pos])
             o_end   = int(orig.edge_end_node[o_pos])
             near_id = int(orig.nearest_edge_id[o_pos])
@@ -785,6 +823,72 @@ class AggregateFlow(Base):
         )
         self._csr_rev = self._csr_fwd.T.tocsr()
 
+    def _run_od_batch(self, ns, origin_index, dest_index, paired_only: bool) -> None:
+        """Build this batch's CSR, run its pairs, and add into the flow arrays.
+
+        ``paired_only`` keeps the single-pass shortcut that skips
+        destinations nobody named. A batch's destinations are already
+        that set, so the mask (sized to the full layer) must not be
+        applied to the smaller CSR.
+        """
+        self._build_digraph(
+            elevation=ns["elevation"],
+            elevation_penalty=ns["elevation_penalty"],
+            origin_index=origin_index,
+            dest_index=dest_index,
+        )
+        t_csr = time.perf_counter()
+        self._build_csr()
+        self.logger.log(
+            "AggregateFlow",
+            f"CSR build: {time.perf_counter()-t_csr:.2f}s "
+            f"(n_arcs={int(len(self._csr_indices))})", v=1,
+        )
+        # The searches read the CSR. Drop the NetworkX graph before them.
+        self._digraph = None
+
+        if ns["use_turns"]:
+            t_lg = time.perf_counter()
+            self._build_line_graph_turns(ns)
+            self.logger.log(
+                "AggregateFlow",
+                f"Line graph (turn-aware): {self._lg_n_states:,} states, "
+                f"{int(self._lg_indices.shape[0]):,} transitions, "
+                f"built in {time.perf_counter()-t_lg:.2f}s "
+                f"(threshold={ns['turn_thresh']:.0f} deg, "
+                f"penalty={ns['turn_amt']:.1f}).",
+                v=1,
+            )
+            t_bwd = time.perf_counter()
+            dest_grad_sparse = self._precompute_dest_gradients_turns(
+                ns, paired_only=paired_only,
+            )
+            self.logger.log(
+                "AggregateFlow",
+                f"Backward gradients (turn-aware): {self._n_destinations} "
+                f"destinations in {time.perf_counter()-t_bwd:.2f}s "
+                f"(limit={self._gradient_limit(ns):.0f}).",
+                v=1,
+            )
+            self._process_origins_aggregate_turns(
+                dest_grad_sparse, ns, origin_index, dest_index,
+            )
+        else:
+            t_bwd = time.perf_counter()
+            dest_grad_sparse = self._precompute_dest_gradients(
+                ns, paired_only=paired_only,
+            )
+            self.logger.log(
+                "AggregateFlow",
+                f"Backward gradients: {self._n_destinations} destinations "
+                f"in {time.perf_counter()-t_bwd:.2f}s "
+                f"(limit={self._gradient_limit(ns):.0f}).",
+                v=1,
+            )
+            self._process_origins_aggregate(
+                dest_grad_sparse, ns, origin_index, dest_index,
+            )
+
     def Centrality(self, settings) -> None:
         """Compute per-edge aggregate flow. Populates self.edge_flow*."""
         ns = self._prepare_params(settings)
@@ -808,7 +912,8 @@ class AggregateFlow(Base):
             + (f" (midpoint=auto, kappa={ns['kappa']:g})"
                if ns['midpoint_auto'] and ns['path_penalty'] == "logistic"
                else "")
-            + f", turns={ns['use_turns']}",
+            + f", turns={ns['use_turns']}"
+            + (", assigned_routing=ON" if ns["assigned_routing"] else ""),
             v=1,
         )
 
@@ -848,20 +953,8 @@ class AggregateFlow(Base):
                 "for shortest-route preference.", v=1,
             )
 
-        self._build_digraph(
-            elevation=ns["elevation"],
-            elevation_penalty=ns["elevation_penalty"],
-        )
-
-        t_csr = time.perf_counter()
-        self._build_csr()
-        self.logger.log(
-            "AggregateFlow",
-            f"CSR build: {time.perf_counter()-t_csr:.2f}s "
-            f"(n_arcs={int(len(self._csr_indices))})", v=1,
-        )
-
-        # Result buffers.
+        # Result buffers. Batches add into these; they are network-sized
+        # and do not grow with the number of pairs.
         n_edges = int(len(self.topology.network.geometry))
         n_net   = self._n_network_nodes
         self.edge_flow_AB = np.zeros(n_edges, dtype=np.float64)
@@ -875,49 +968,28 @@ class AggregateFlow(Base):
         self._elastic_knn      = None
         self._elastic_factors  = None
 
-        if ns["use_turns"]:
-            # ---- TURN-AWARE PATH (line graph / arc states) -----------
-            # Completely separate from the turns=False pipeline below:
-            # nothing in the node-graph path is touched by this branch.
-            t_lg = time.perf_counter()
-            self._build_line_graph_turns(ns)
+        n_orig = int(len(self.topology.origins.node_weight))
+        self._batch_progress = {"done": 0, "total": n_orig, "t0": None}
+        batches, one_pass = self._od_batches(ns, settings)
+        if not one_pass:
             self.logger.log(
                 "AggregateFlow",
-                f"Line graph (turn-aware): {self._lg_n_states:,} states, "
-                f"{int(self._lg_indices.shape[0]):,} transitions, "
-                f"built in {time.perf_counter()-t_lg:.2f}s "
-                f"(threshold={ns['turn_thresh']:.0f} deg, "
-                f"penalty={ns['turn_amt']:.1f}).",
+                f"Assigned pairs: {n_orig:,} origins in {len(batches)} "
+                f"batches of up to {int(settings.flow_od_batch_size)}.",
                 v=1,
             )
-
-            t_bwd = time.perf_counter()
-            dest_grad_sparse = self._precompute_dest_gradients_turns(ns)
-            self.logger.log(
-                "AggregateFlow",
-                f"Backward gradients (turn-aware): {self._n_destinations} "
-                f"destinations in {time.perf_counter()-t_bwd:.2f}s "
-                f"(limit={self._gradient_limit(ns):.0f}).",
-                v=1,
+        for batch_i, (origin_index, dest_index) in enumerate(batches):
+            if not one_pass:
+                self.logger.log(
+                    "AggregateFlow",
+                    f"OD batch {batch_i + 1}/{len(batches)}: "
+                    f"{len(origin_index):,} origins, "
+                    f"{len(dest_index):,} destinations.",
+                    v=1,
+                )
+            self._run_od_batch(
+                ns, origin_index, dest_index, paired_only=one_pass,
             )
-
-            self._process_origins_aggregate_turns(dest_grad_sparse, ns)
-        else:
-            # ---- NODE-GRAPH PATH (unchanged) -------------------------
-            # Precompute backward Dijkstras (distances + predecessor
-            # trees) from destination virtual nodes.
-            t_bwd = time.perf_counter()
-            dest_grad_sparse = self._precompute_dest_gradients(ns)
-            self.logger.log(
-                "AggregateFlow",
-                f"Backward gradients: {self._n_destinations} destinations "
-                f"in {time.perf_counter()-t_bwd:.2f}s "
-                f"(limit={self._gradient_limit(ns):.0f}).",
-                v=1,
-            )
-
-            # Origin loop.
-            self._process_origins_aggregate(dest_grad_sparse, ns)
 
         # Assemble undirected edge_flow.
         self.edge_flow = self.edge_flow_AB + self.edge_flow_BA
@@ -933,6 +1005,7 @@ class AggregateFlow(Base):
             f"nonzero={int(np.count_nonzero(self.edge_flow))}",
             v=1,
         )
+        self._log_assigned_routing_summary(ns)
 
     def _accumulate_observer_flows(self, bw_AB, bw_BA) -> None:
         """Observer point flow accumulation.
@@ -999,7 +1072,159 @@ class AggregateFlow(Base):
     def _gradient_limit(self, ns) -> float:
         return self._gradient_limit_for(ns)
 
-    def _precompute_dest_gradients(self, ns):
+    def _assigned_match(self, o_pos: int) -> np.ndarray:
+        """Destination positions whose id matches this origin.
+
+        Call only when assigned routing is on. An empty array means the
+        origin's id names no destination.
+        """
+        key = self.topology.origins.assigned_dest_id[o_pos]
+        if key is None:
+            return np.zeros(0, dtype=np.int32)
+        allowed = self.topology.destinations.id_to_dest_indices.get(key)
+        if allowed is None or len(allowed) == 0:
+            return np.zeros(0, dtype=np.int32)
+        return allowed
+
+    def _local_allowed(self, o_global: int, dest_lookup: np.ndarray) -> np.ndarray:
+        """Destination positions in the current CSR for this origin.
+
+        ``dest_lookup[global_dest]`` is that destination's row in the
+        batch graph, or -1 when the destination is not in this batch.
+        The stored id index is not modified.
+        """
+        allowed = self._assigned_match(o_global)
+        if allowed.size == 0:
+            return allowed
+        local = dest_lookup[allowed]
+        return local[local >= 0]
+
+    def _batch_indices(self, origin_index, dest_index, assigned: bool):
+        """Layer positions for this CSR, plus a global-to-local dest map.
+
+        The map is built only for assigned routing. ``-1`` means that
+        destination is not a virtual node in the current graph.
+        """
+        origins = self.topology.origins
+        dest = self.topology.destinations
+        if origin_index is None:
+            origin_index = np.arange(len(origins.node_weight), dtype=np.int64)
+        else:
+            origin_index = np.asarray(origin_index, dtype=np.int64)
+        if dest_index is None:
+            dest_index = np.arange(len(dest.node_weight), dtype=np.int64)
+        else:
+            dest_index = np.asarray(dest_index, dtype=np.int64)
+        lookup = None
+        if assigned:
+            lookup = np.full(len(dest.node_weight), -1, dtype=np.int32)
+            if dest_index.size:
+                lookup[dest_index] = np.arange(dest_index.size, dtype=np.int32)
+        return origin_index, dest_index, lookup
+
+    def _dest_positions_for_origins(self, origin_positions: np.ndarray) -> np.ndarray:
+        """Destinations named by these origins, in ascending position."""
+        n_dest = int(len(self.topology.destinations.node_weight))
+        mask = np.zeros(n_dest, dtype=bool)
+        for o_pos in origin_positions:
+            allowed = self._assigned_match(int(o_pos))
+            if allowed.size:
+                mask[allowed] = True
+        return np.flatnonzero(mask).astype(np.int64)
+
+    def _od_batches(self, ns, settings):
+        """Origin/destination positions for each graph build.
+
+        Returns ``(batches, one_pass)``. ``one_pass`` is the full point
+        layers in a single graph. A positive ``flow_od_batch_size``
+        splits assigned origins; all-pairs runs stay one pass.
+        """
+        n_orig = int(len(self.topology.origins.node_weight))
+        n_dest = int(len(self.topology.destinations.node_weight))
+        full_o = np.arange(n_orig, dtype=np.int64)
+        full_d = np.arange(n_dest, dtype=np.int64)
+        size = int(settings.flow_od_batch_size)
+        if size <= 0 or not ns["assigned_routing"]:
+            if size > 0 and not ns["assigned_routing"]:
+                self.logger.log(
+                    "AggregateFlow",
+                    f"flow_od_batch_size={size} applies to assigned pairs "
+                    "only. origin_destination_id_column and "
+                    "destination_id_column are not both set, so this run "
+                    "is one pass over every origin and destination.",
+                    v=1,
+                )
+            return [(full_o, full_d)], True
+
+        batches = []
+        for start in range(0, n_orig, size):
+            o_idx = full_o[start:start + size]
+            batches.append((o_idx, self._dest_positions_for_origins(o_idx)))
+        return batches, False
+
+    def _note_assigned(self, kind: str) -> None:
+        with self._assigned_stats_lock:
+            self._assigned_stats[kind] += 1
+
+    def _log_assigned_routing_summary(self, ns) -> None:
+        if not ns.get("assigned_routing"):
+            return
+        n_origins = len(self.topology.origins.node_weight)
+        no_match = self._assigned_stats["no_match"]
+        unreach = self._assigned_stats["unreachable"]
+        served = n_origins - no_match - unreach
+        self.logger.log(
+            "AggregateFlow",
+            f"Assigned-routing summary: "
+            f"{served}/{n_origins} origins served; "
+            f"{no_match} skipped (assigned ID matched no destination); "
+            f"{unreach} skipped (assigned destinations not reachable "
+            f"within {ns['search_radius']:.0f}m). "
+            "Check the join column / search_radius if these counts "
+            "are unexpectedly high.",
+            v=1,
+        )
+
+    def _gradients_for_active(self, rev_csr, source_ids, limit, active):
+        """Backward Dijkstra for destinations some origin actually names.
+
+        Inactive destinations keep an empty slice so destination indexing
+        in the origin loop does not change. Parts are appended in
+        ascending destination order, matching the cumsum indptr.
+        """
+        n_src = int(source_ids.shape[0])
+        n_total = int(rev_csr.shape[0])
+        counts = np.zeros(n_src, dtype=np.int64)
+        idx_parts, dist_parts, pred_parts = [], [], []
+        active_idx = np.flatnonzero(np.asarray(active, dtype=bool))
+        if active_idx.size:
+            chunk = max(1, int(1e8 // max(n_total, 1)))
+            for s in range(0, int(active_idx.size), chunk):
+                batch = active_idx[s:s + chunk]
+                dist, preds = _scipy_dijkstra(
+                    rev_csr, directed=True,
+                    indices=source_ids[batch],
+                    limit=limit,
+                    return_predecessors=True,
+                )
+                if dist.ndim == 1:
+                    dist = dist[None, :]
+                    preds = preds[None, :]
+                finite = np.isfinite(dist)
+                for k in range(batch.shape[0]):
+                    cols = np.flatnonzero(finite[k])
+                    counts[int(batch[k])] = cols.shape[0]
+                    idx_parts.append(cols.astype(np.int64))
+                    dist_parts.append(dist[k, cols].astype(np.float64))
+                    pred_parts.append(preds[k, cols].astype(np.int32))
+        indptr = np.zeros(n_src + 1, dtype=np.int64)
+        np.cumsum(counts, out=indptr[1:])
+        nodes = np.concatenate(idx_parts) if idx_parts else np.zeros(0, np.int64)
+        dist_out = np.concatenate(dist_parts) if dist_parts else np.zeros(0, np.float64)
+        pred_out = np.concatenate(pred_parts) if pred_parts else np.zeros(0, np.int32)
+        return indptr, nodes, dist_out, pred_out
+
+    def _precompute_dest_gradients(self, ns, paired_only=True):
         """Bounded backward Dijkstra from every destination virtual node.
 
         Returns a SPARSE gradient structure (indptr, nodes, dist, pred):
@@ -1017,6 +1242,25 @@ class AggregateFlow(Base):
         n_total  = self._csr_indptr.shape[0] - 1
         limit    = self._gradient_limit(ns)
         dest_nodes = np.arange(n_net, n_net + n_dest, dtype=np.int64)
+
+        # Assigned routing on a full-layer CSR: search only destinations
+        # some origin names. A batch CSR already contains just those
+        # destinations, and the full-layer mask would not match it.
+        active = None
+        if paired_only:
+            active = getattr(self.topology.destinations, "paired_anywhere", None)
+        if active is not None:
+            indptr, nodes, dist, pred = self._gradients_for_active(
+                self._csr_rev, dest_nodes, limit, active,
+            )
+            self.logger.log(
+                "AggregateFlow",
+                f"Gradient storage (assigned routing): {nodes.shape[0]:,} "
+                f"finite entries for {int(np.count_nonzero(active))} of "
+                f"{n_dest} destinations.",
+                v=2,
+            )
+            return indptr, nodes, dist, pred
 
         # Chunked scipy calls bound the dense intermediate to ~0.8 GB.
         chunk = max(1, int(1e8 // max(n_total, 1)))
@@ -1057,15 +1301,24 @@ class AggregateFlow(Base):
     # ------------------------------------------------------------------
     # Origin driver.
     # ------------------------------------------------------------------
-    def _process_origins_aggregate(self, dest_grad_sparse, ns) -> None:
-        """Loop over origins; per-OD run the via-arc loading kernel."""
+    def _process_origins_aggregate(self, dest_grad_sparse, ns,
+                                   origin_index=None, dest_index=None) -> None:
+        """Loop over origins; per-OD run the via-arc loading kernel.
+
+        ``origin_index`` and ``dest_index`` follow this CSR's virtual
+        nodes. Defaults are every loaded origin and destination.
+        """
         g_indptr, g_nodes, g_dist, g_pred = dest_grad_sparse
         n_total_nodes = self._csr_indptr.shape[0] - 1
         n_net       = self._n_network_nodes
-        n_dest      = self._n_destinations
         origins     = self.topology.origins
         dest        = self.topology.destinations
-        n_origins   = int(len(origins.node_weight))
+        origin_index, dest_index, dest_lookup = self._batch_indices(
+            origin_index, dest_index, ns["assigned_routing"],
+        )
+        n_origins   = int(origin_index.shape[0])
+        n_dest      = int(dest_index.shape[0])
+        n_origins_all = int(self._batch_progress["total"])
 
         # Decay-curve id for the via-arc weighting.
         curve_name = ns["path_penalty"]
@@ -1091,9 +1344,9 @@ class AggregateFlow(Base):
         decay_curve_dcy   = ns["decay_curve"]
         use_o_weights     = bool(ns["use_o_weights"])
         use_d_weights     = bool(ns["use_d_weights"])
-        dest_weights      = np.asarray(dest.node_weight, dtype=np.float64)
+        dest_weights      = np.asarray(dest.node_weight, dtype=np.float64)[dest_index]
         dest_node_ids     = np.arange(n_net, n_net + n_dest, dtype=np.int64)
-        dest_edge_ids     = np.asarray(dest.nearest_edge_id, dtype=np.int64)
+        dest_edge_ids     = np.asarray(dest.nearest_edge_id, dtype=np.int64)[dest_index]
 
         mode   = ns["mode"]
         ratio  = float(ns["ratio"])
@@ -1125,8 +1378,7 @@ class AggregateFlow(Base):
 
         # Progress tracking (~100 log lines over the run, thread-safe).
         progress_lock = threading.Lock()
-        n_done        = [0]                          # boxed for closure
-        log_every     = max(1, n_origins // 100)
+        log_every     = max(1, n_origins_all // 100)
 
         def _process_stripe(slot: int) -> None:
             """Process origins assigned to this thread via static striping."""
@@ -1141,7 +1393,8 @@ class AggregateFlow(Base):
             pd_buf = np.full(n_total_nodes, -9999, dtype=np.int32)
 
             for o_pos in range(slot, n_origins, n_threads):
-                o_weight = float(origins.node_weight[o_pos])
+                g_o = int(origin_index[o_pos])
+                o_weight = float(origins.node_weight[g_o])
                 if use_o_weights and o_weight == 0.0:
                     # Empty-weight origin — still counts as processed for
                     # progress bookkeeping.
@@ -1150,113 +1403,155 @@ class AggregateFlow(Base):
                     if not use_o_weights:
                         o_weight = 1.0
 
-                    # Origin virtual node index (added to CSR by
-                    # _build_digraph) and the origin snap edge id.
-                    origin_virtual = self._first_origin_node + o_pos
-                    o_edge_id      = int(origins.nearest_edge_id[o_pos])
+                    # Unmatched assigned origins generate no trips, so
+                    # skip the forward search entirely.
+                    allowed = None
+                    if ns["assigned_routing"]:
+                        allowed = self._local_allowed(g_o, dest_lookup)
+                        if allowed.size == 0:
+                            self._note_assigned("no_match")
+                            allowed = None
 
-                    # Forward Dijkstra from the origin virtual node
-                    # (single source, bounded by the gradient limit)
-                    # with predecessors.  scipy_dijkstra releases the
-                    # GIL for its native inner loop, so threading here
-                    # scales across cores.
-                    d_o, pred_o = _scipy_dijkstra(
-                        self._csr_fwd, directed=True,
-                        indices=origin_virtual, limit=grad_limit,
-                        return_predecessors=True,
-                    )
+                    if allowed is not None or not ns["assigned_routing"]:
+                        # Origin virtual node index (added to CSR by
+                        # _build_digraph) and the origin snap edge id.
+                        origin_virtual = self._first_origin_node + o_pos
+                        o_edge_id      = int(origins.nearest_edge_id[g_o])
 
-                    d_shortest_arr = d_o[dest_node_ids]
-                    if same_od and o_pos < d_shortest_arr.shape[0]:
-                        # same O/D layer: a point never serves itself
-                        d_shortest_arr = d_shortest_arr.copy()
-                        d_shortest_arr[o_pos] = np.inf
-
-                    trip_vols = _compute_trip_volumes(
-                        o_weight, dest_weights, d_shortest_arr,
-                        radius, gravity_beta, decay_on, decay_curve_dcy,
-                        use_nearest, use_d_weights,
-                        ns["decay_method"], float(ns["gravity_cap"]),
-                        int(ns["k_nearest"]),
-                    )
-
-                    for d_idx in range(n_dest):
-                        d_shortest = float(d_shortest_arr[d_idx])
-                        trip_vol   = float(trip_vols[d_idx])
-                        if trip_vol <= 0.0 or not np.isfinite(d_shortest):
-                            continue
-                        if d_shortest > radius:
-                            continue
-
-                        budget = float(_cutoff_for_shortest(
-                            d_shortest, mode, ratio, buffer,
-                            power_gamma, power_alpha,
-                        ))
-
-                        # Per-OD logistic midpoint ("auto"): a fixed
-                        # fraction of this pair's own excess budget, so
-                        # the weight profile is scale-free across trip
-                        # lengths.
-                        if midpoint_auto:
-                            mp_od = kappa * max(budget - d_shortest, 0.0)
-                            if mp_od < 1e-9:
-                                mp_od = 1e-9
-                        else:
-                            mp_od = decay_midpoint
-
-                        # Scatter this destination's sparse gradient into
-                        # the reusable dense buffers for the kernel.
-                        s0, s1 = g_indptr[d_idx], g_indptr[d_idx + 1]
-                        cols = g_nodes[s0:s1]
-                        dd_buf[cols] = g_dist[s0:s1]
-                        pd_buf[cols] = g_pred[s0:s1]
-
-                        delivered = _accumulate_od_flow(
-                            self._csr_indptr, self._csr_indices, self._csr_weights,
-                            self._csr_edge_id, self._csr_direction,
-                            d_o, dd_buf, pred_o, pd_buf,
-                            origin_virtual, int(dest_node_ids[d_idx]),
-                            o_edge_id, int(dest_edge_ids[d_idx]),
-                            d_shortest, budget,
-                            decay_curve_id, decay_beta, mp_od,
-                            trip_vol,
-                            n_net,
-                            buf_AB, buf_BA, buf_node,
+                        # Forward Dijkstra from the origin virtual node
+                        # (single source, bounded by the gradient limit)
+                        # with predecessors.  scipy_dijkstra releases the
+                        # GIL for its native inner loop, so threading here
+                        # scales across cores.
+                        d_o, pred_o = _scipy_dijkstra(
+                            self._csr_fwd, directed=True,
+                            indices=origin_virtual, limit=grad_limit,
+                            return_predecessors=True,
                         )
 
-                        # Reset only the touched entries.
-                        dd_buf[cols] = np.inf
-                        pd_buf[cols] = -9999
+                        # Copy before writing: this is a view into d_o,
+                        # which the via-arc kernel still reads.
+                        d_shortest_arr = np.array(
+                            d_o[dest_node_ids], dtype=np.float64, copy=True,
+                        )
+                        if same_od:
+                            # same O/D layer: a point never serves itself.
+                            # dest_index maps local rows back to layer
+                            # positions, so batching cannot shift the match.
+                            self_local = np.flatnonzero(dest_index == g_o)
+                            if self_local.size:
+                                d_shortest_arr[self_local] = np.inf
 
-                        gap = abs(delivered - trip_vol)
-                        if gap > 1e-6 * max(1.0, trip_vol):
-                            local_n_gap[slot] += 1
-                            if gap > local_worst[slot]:
-                                local_worst[slot] = gap
+                        d_iter = range(n_dest)
+                        run_pairs = True
+                        if ns["assigned_routing"]:
+                            blocked = np.ones(n_dest, dtype=bool)
+                            blocked[allowed] = False
+                            d_shortest_arr[blocked] = np.inf
+                            reachable = np.isfinite(d_shortest_arr) & (d_shortest_arr <= radius)
+                            if not bool(reachable.any()):
+                                self._note_assigned("unreachable")
+                                run_pairs = False
+                            else:
+                                d_iter = allowed
+
+                        if run_pairs:
+                            trip_vols = _compute_trip_volumes(
+                                o_weight, dest_weights, d_shortest_arr,
+                                radius, gravity_beta, decay_on, decay_curve_dcy,
+                                use_nearest, use_d_weights,
+                                ns["decay_method"], float(ns["gravity_cap"]),
+                                int(ns["k_nearest"]),
+                            )
+
+                            for d_idx in d_iter:
+                                d_shortest = float(d_shortest_arr[d_idx])
+                                trip_vol   = float(trip_vols[d_idx])
+                                if trip_vol <= 0.0 or not np.isfinite(d_shortest):
+                                    continue
+                                if d_shortest > radius:
+                                    continue
+
+                                budget = float(_cutoff_for_shortest(
+                                    d_shortest, mode, ratio, buffer,
+                                    power_gamma, power_alpha,
+                                ))
+
+                                # Per-OD logistic midpoint ("auto"): a fixed
+                                # fraction of this pair's own excess budget, so
+                                # the weight profile is scale-free across trip
+                                # lengths.
+                                if midpoint_auto:
+                                    mp_od = kappa * max(budget - d_shortest, 0.0)
+                                    if mp_od < 1e-9:
+                                        mp_od = 1e-9
+                                else:
+                                    mp_od = decay_midpoint
+
+                                # Scatter this destination's sparse gradient into
+                                # the reusable dense buffers for the kernel.
+                                s0, s1 = g_indptr[d_idx], g_indptr[d_idx + 1]
+                                cols = g_nodes[s0:s1]
+                                dd_buf[cols] = g_dist[s0:s1]
+                                pd_buf[cols] = g_pred[s0:s1]
+
+                                delivered = _accumulate_od_flow(
+                                    self._csr_indptr, self._csr_indices, self._csr_weights,
+                                    self._csr_edge_id, self._csr_direction,
+                                    d_o, dd_buf, pred_o, pd_buf,
+                                    origin_virtual, int(dest_node_ids[d_idx]),
+                                    o_edge_id, int(dest_edge_ids[d_idx]),
+                                    d_shortest, budget,
+                                    decay_curve_id, decay_beta, mp_od,
+                                    trip_vol,
+                                    n_net,
+                                    buf_AB, buf_BA, buf_node,
+                                )
+
+                                # Reset only the touched entries.
+                                dd_buf[cols] = np.inf
+                                pd_buf[cols] = -9999
+
+                                gap = abs(delivered - trip_vol)
+                                if gap > 1e-6 * max(1.0, trip_vol):
+                                    local_n_gap[slot] += 1
+                                    if gap > local_worst[slot]:
+                                        local_worst[slot] = gap
 
                 # Progress update — cheap counter increment under lock,
                 # periodic log line with rate + ETA.
                 with progress_lock:
-                    n_done[0] += 1
-                    done = n_done[0]
-                    if done % log_every == 0 or done == n_origins:
+                    self._batch_progress["done"] += 1
+                    done = self._batch_progress["done"]
+                    total = self._batch_progress["total"]
+                    if done % log_every == 0 or done == total:
                         elapsed = time.perf_counter() - t_loop
                         rate    = done / elapsed if elapsed > 0 else 0.0
-                        eta_min = (n_origins - done) / rate / 60.0 if rate > 0 else 0.0
+                        eta_min = (total - done) / rate / 60.0 if rate > 0 else 0.0
                         self.logger.log(
                             "AggregateFlow",
-                            f"  origin {done:,}/{n_origins:,} "
-                            f"({100.0*done/n_origins:.1f}%, "
+                            f"  origin {done:,}/{total:,} "
+                            f"({100.0*done/total:.1f}%, "
                             f"{rate:.0f}/s, ETA {eta_min:.1f} min)",
                             v=1,
                         )
 
-        self.logger.log(
-            "AggregateFlow",
-            f"Origin loop: {n_origins:,} origins across {n_threads} thread(s) "
-            f"(static striped assignment).", v=1,
-        )
-        t_loop = time.perf_counter()
+        if n_origins == n_origins_all:
+            loop_msg = (
+                f"Origin loop: {n_origins:,} origins across {n_threads} thread(s) "
+                f"(static striped assignment)."
+            )
+        else:
+            loop_msg = (
+                f"Origin loop: {n_origins:,} origins in this batch "
+                f"({n_origins_all:,} overall) across {n_threads} thread(s) "
+                f"(static striped assignment)."
+            )
+        self.logger.log("AggregateFlow", loop_msg, v=1)
+        t_batch = time.perf_counter()
+        if self._batch_progress["t0"] is None:
+            self._batch_progress["t0"] = t_batch
+        t_loop = self._batch_progress["t0"]
         if n_threads == 1:
             # Fast-path — avoid thread-pool spawn overhead for tiny runs.
             _process_stripe(0)
@@ -1278,12 +1573,19 @@ class AggregateFlow(Base):
         n_gap     = sum(local_n_gap)
         worst_gap = max(local_worst) if local_worst else 0.0
 
-        self.logger.log(
-            "AggregateFlow",
-            f"Origin loop: {n_origins:,} origins in "
-            f"{time.perf_counter()-t_loop:.2f}s ({n_threads} thread(s)).",
-            v=1,
-        )
+        if n_origins == n_origins_all:
+            done_msg = (
+                f"Origin loop: {n_origins:,} origins in "
+                f"{time.perf_counter()-t_batch:.2f}s ({n_threads} thread(s))."
+            )
+        else:
+            done_msg = (
+                f"Origin loop: {n_origins:,} origins in this batch in "
+                f"{time.perf_counter()-t_batch:.2f}s "
+                f"({self._batch_progress['done']:,}/{n_origins_all:,} overall, "
+                f"{n_threads} thread(s))."
+            )
+        self.logger.log("AggregateFlow", done_msg, v=1)
         if n_gap > 0:
             self.logger.log(
                 "AggregateFlow",
@@ -1347,7 +1649,7 @@ class AggregateFlow(Base):
         )
         self._lg_rev = self._lg_fwd.T.tocsr()
 
-    def _precompute_dest_gradients_turns(self, ns):
+    def _precompute_dest_gradients_turns(self, ns, paired_only=True):
         """Bounded backward Dijkstra from every destination STATE on the
         reversed line graph. Same sparse (indptr, states, dist, pred)
         layout and chunking strategy as the node-graph version."""
@@ -1355,6 +1657,22 @@ class AggregateFlow(Base):
         n_states = self._lg_n_states
         limit    = self._gradient_limit(ns)
         d_states = self._lg_d_states
+
+        active = None
+        if paired_only:
+            active = getattr(self.topology.destinations, "paired_anywhere", None)
+        if active is not None:
+            indptr, nodes, dist, pred = self._gradients_for_active(
+                self._lg_rev, d_states, limit, active,
+            )
+            self.logger.log(
+                "AggregateFlow",
+                f"Gradient storage (turn-aware, assigned routing): "
+                f"{nodes.shape[0]:,} finite entries for "
+                f"{int(np.count_nonzero(active))} of {n_dest} destinations.",
+                v=2,
+            )
+            return indptr, nodes, dist, pred
 
         chunk = max(1, int(1e8 // max(n_states, 1)))
         idx_parts, dist_parts, pred_parts = [], [], []
@@ -1389,17 +1707,22 @@ class AggregateFlow(Base):
         )
         return indptr, nodes, dist, pred
 
-    def _process_origins_aggregate_turns(self, dest_grad_sparse, ns) -> None:
+    def _process_origins_aggregate_turns(self, dest_grad_sparse, ns,
+                                         origin_index=None, dest_index=None) -> None:
         """Origin loop for the turn-aware pipeline. Structure mirrors
         ``_process_origins_aggregate``; only the search space (line
         graph) and the kernel differ."""
         g_indptr, g_nodes, g_dist, g_pred = dest_grad_sparse
         n_states  = self._lg_n_states
         n_net     = self._n_network_nodes
-        n_dest    = self._n_destinations
         origins   = self.topology.origins
         dest      = self.topology.destinations
-        n_origins = int(len(origins.node_weight))
+        origin_index, dest_index, dest_lookup = self._batch_indices(
+            origin_index, dest_index, ns["assigned_routing"],
+        )
+        n_origins = int(origin_index.shape[0])
+        n_dest    = int(dest_index.shape[0])
+        n_origins_all = int(self._batch_progress["total"])
 
         curve_name = ns["path_penalty"]
         if curve_name == "equal":
@@ -1423,8 +1746,8 @@ class AggregateFlow(Base):
         decay_curve_dcy   = ns["decay_curve"]
         use_o_weights     = bool(ns["use_o_weights"])
         use_d_weights     = bool(ns["use_d_weights"])
-        dest_weights      = np.asarray(dest.node_weight, dtype=np.float64)
-        dest_edge_ids     = np.asarray(dest.nearest_edge_id, dtype=np.int64)
+        dest_weights      = np.asarray(dest.node_weight, dtype=np.float64)[dest_index]
+        dest_edge_ids     = np.asarray(dest.nearest_edge_id, dtype=np.int64)[dest_index]
         d_states          = self._lg_d_states
 
         mode   = ns["mode"]
@@ -1452,8 +1775,7 @@ class AggregateFlow(Base):
         local_worst = [0.0] * n_threads
 
         progress_lock = threading.Lock()
-        n_done        = [0]
-        log_every     = max(1, n_origins // 100)
+        log_every     = max(1, n_origins_all // 100)
 
         def _process_stripe(slot: int) -> None:
             buf_AB   = local_AB[slot]
@@ -1463,103 +1785,139 @@ class AggregateFlow(Base):
             pd_buf = np.full(n_states, -9999, dtype=np.int32)
 
             for o_pos in range(slot, n_origins, n_threads):
-                o_weight = float(origins.node_weight[o_pos])
+                g_o = int(origin_index[o_pos])
+                o_weight = float(origins.node_weight[g_o])
                 if use_o_weights and o_weight == 0.0:
                     pass
                 else:
                     if not use_o_weights:
                         o_weight = 1.0
 
-                    o_state   = int(self._lg_o_states[o_pos])
-                    o_edge_id = int(origins.nearest_edge_id[o_pos])
+                    allowed = None
+                    if ns["assigned_routing"]:
+                        allowed = self._local_allowed(g_o, dest_lookup)
+                        if allowed.size == 0:
+                            self._note_assigned("no_match")
+                            allowed = None
 
-                    d_o, pred_o = _scipy_dijkstra(
-                        self._lg_fwd, directed=True,
-                        indices=o_state, limit=grad_limit,
-                        return_predecessors=True,
-                    )
+                    if allowed is not None or not ns["assigned_routing"]:
+                        o_state   = int(self._lg_o_states[o_pos])
+                        o_edge_id = int(origins.nearest_edge_id[g_o])
 
-                    d_shortest_arr = d_o[d_states]
-                    if same_od and o_pos < d_shortest_arr.shape[0]:
-                        d_shortest_arr = d_shortest_arr.copy()
-                        d_shortest_arr[o_pos] = np.inf
-
-                    trip_vols = _compute_trip_volumes(
-                        o_weight, dest_weights, d_shortest_arr,
-                        radius, gravity_beta, decay_on, decay_curve_dcy,
-                        use_nearest, use_d_weights,
-                        ns["decay_method"], float(ns["gravity_cap"]),
-                        int(ns["k_nearest"]),
-                    )
-
-                    for d_idx in range(n_dest):
-                        d_shortest = float(d_shortest_arr[d_idx])
-                        trip_vol   = float(trip_vols[d_idx])
-                        if trip_vol <= 0.0 or not np.isfinite(d_shortest):
-                            continue
-                        if d_shortest > radius:
-                            continue
-
-                        budget = float(_cutoff_for_shortest(
-                            d_shortest, mode, ratio, buffer,
-                            power_gamma, power_alpha,
-                        ))
-
-                        if midpoint_auto:
-                            mp_od = kappa * max(budget - d_shortest, 0.0)
-                            if mp_od < 1e-9:
-                                mp_od = 1e-9
-                        else:
-                            mp_od = decay_midpoint
-
-                        s0, s1 = g_indptr[d_idx], g_indptr[d_idx + 1]
-                        cols = g_nodes[s0:s1]
-                        dd_buf[cols] = g_dist[s0:s1]
-                        pd_buf[cols] = g_pred[s0:s1]
-
-                        delivered = _accumulate_od_flow_turns(
-                            st_eid, st_dir, st_head, st_is_net, st_src,
-                            d_o, dd_buf, pred_o, pd_buf,
-                            o_state, int(d_states[d_idx]),
-                            n_net + d_idx,
-                            o_edge_id, int(dest_edge_ids[d_idx]),
-                            d_shortest, budget,
-                            decay_curve_id, decay_beta, mp_od,
-                            trip_vol,
-                            n_net,
-                            buf_AB, buf_BA, buf_node,
+                        d_o, pred_o = _scipy_dijkstra(
+                            self._lg_fwd, directed=True,
+                            indices=o_state, limit=grad_limit,
+                            return_predecessors=True,
                         )
 
-                        dd_buf[cols] = np.inf
-                        pd_buf[cols] = -9999
+                        d_shortest_arr = np.array(
+                            d_o[d_states], dtype=np.float64, copy=True,
+                        )
+                        if same_od:
+                            self_local = np.flatnonzero(dest_index == g_o)
+                            if self_local.size:
+                                d_shortest_arr[self_local] = np.inf
 
-                        gap = abs(delivered - trip_vol)
-                        if gap > 1e-6 * max(1.0, trip_vol):
-                            local_n_gap[slot] += 1
-                            if gap > local_worst[slot]:
-                                local_worst[slot] = gap
+                        d_iter = range(n_dest)
+                        run_pairs = True
+                        if ns["assigned_routing"]:
+                            blocked = np.ones(n_dest, dtype=bool)
+                            blocked[allowed] = False
+                            d_shortest_arr[blocked] = np.inf
+                            reachable = np.isfinite(d_shortest_arr) & (d_shortest_arr <= radius)
+                            if not bool(reachable.any()):
+                                self._note_assigned("unreachable")
+                                run_pairs = False
+                            else:
+                                d_iter = allowed
+
+                        if run_pairs:
+                            trip_vols = _compute_trip_volumes(
+                                o_weight, dest_weights, d_shortest_arr,
+                                radius, gravity_beta, decay_on, decay_curve_dcy,
+                                use_nearest, use_d_weights,
+                                ns["decay_method"], float(ns["gravity_cap"]),
+                                int(ns["k_nearest"]),
+                            )
+
+                            for d_idx in d_iter:
+                                d_shortest = float(d_shortest_arr[d_idx])
+                                trip_vol   = float(trip_vols[d_idx])
+                                if trip_vol <= 0.0 or not np.isfinite(d_shortest):
+                                    continue
+                                if d_shortest > radius:
+                                    continue
+
+                                budget = float(_cutoff_for_shortest(
+                                    d_shortest, mode, ratio, buffer,
+                                    power_gamma, power_alpha,
+                                ))
+
+                                if midpoint_auto:
+                                    mp_od = kappa * max(budget - d_shortest, 0.0)
+                                    if mp_od < 1e-9:
+                                        mp_od = 1e-9
+                                else:
+                                    mp_od = decay_midpoint
+
+                                s0, s1 = g_indptr[d_idx], g_indptr[d_idx + 1]
+                                cols = g_nodes[s0:s1]
+                                dd_buf[cols] = g_dist[s0:s1]
+                                pd_buf[cols] = g_pred[s0:s1]
+
+                                delivered = _accumulate_od_flow_turns(
+                                    st_eid, st_dir, st_head, st_is_net, st_src,
+                                    d_o, dd_buf, pred_o, pd_buf,
+                                    o_state, int(d_states[d_idx]),
+                                    n_net + d_idx,
+                                    o_edge_id, int(dest_edge_ids[d_idx]),
+                                    d_shortest, budget,
+                                    decay_curve_id, decay_beta, mp_od,
+                                    trip_vol,
+                                    n_net,
+                                    buf_AB, buf_BA, buf_node,
+                                )
+
+                                dd_buf[cols] = np.inf
+                                pd_buf[cols] = -9999
+
+                                gap = abs(delivered - trip_vol)
+                                if gap > 1e-6 * max(1.0, trip_vol):
+                                    local_n_gap[slot] += 1
+                                    if gap > local_worst[slot]:
+                                        local_worst[slot] = gap
 
                 with progress_lock:
-                    n_done[0] += 1
-                    done = n_done[0]
-                    if done % log_every == 0 or done == n_origins:
+                    self._batch_progress["done"] += 1
+                    done = self._batch_progress["done"]
+                    total = self._batch_progress["total"]
+                    if done % log_every == 0 or done == total:
                         elapsed = time.perf_counter() - t_loop
                         rate    = done / elapsed if elapsed > 0 else 0.0
-                        eta_min = (n_origins - done) / rate / 60.0 if rate > 0 else 0.0
+                        eta_min = (total - done) / rate / 60.0 if rate > 0 else 0.0
                         self.logger.log(
                             "AggregateFlow",
-                            f"  origin {done:,}/{n_origins:,} "
-                            f"({100.0*done/n_origins:.1f}%, "
+                            f"  origin {done:,}/{total:,} "
+                            f"({100.0*done/total:.1f}%, "
                             f"{rate:.0f}/s, ETA {eta_min:.1f} min) [turns]",
                             v=1,
                         )
 
-        self.logger.log(
-            "AggregateFlow",
-            f"Origin loop (turn-aware): {n_origins:,} origins across "
-            f"{n_threads} thread(s).", v=1,
-        )
-        t_loop = time.perf_counter()
+        if n_origins == n_origins_all:
+            loop_msg = (
+                f"Origin loop (turn-aware): {n_origins:,} origins across "
+                f"{n_threads} thread(s)."
+            )
+        else:
+            loop_msg = (
+                f"Origin loop (turn-aware): {n_origins:,} origins in this batch "
+                f"({n_origins_all:,} overall) across {n_threads} thread(s)."
+            )
+        self.logger.log("AggregateFlow", loop_msg, v=1)
+        t_batch = time.perf_counter()
+        if self._batch_progress["t0"] is None:
+            self._batch_progress["t0"] = t_batch
+        t_loop = self._batch_progress["t0"]
         if n_threads == 1:
             _process_stripe(0)
         else:
@@ -1578,12 +1936,19 @@ class AggregateFlow(Base):
         n_gap     = sum(local_n_gap)
         worst_gap = max(local_worst) if local_worst else 0.0
 
-        self.logger.log(
-            "AggregateFlow",
-            f"Origin loop (turn-aware): {n_origins:,} origins in "
-            f"{time.perf_counter()-t_loop:.2f}s ({n_threads} thread(s)).",
-            v=1,
-        )
+        if n_origins == n_origins_all:
+            done_msg = (
+                f"Origin loop (turn-aware): {n_origins:,} origins in "
+                f"{time.perf_counter()-t_batch:.2f}s ({n_threads} thread(s))."
+            )
+        else:
+            done_msg = (
+                f"Origin loop (turn-aware): {n_origins:,} origins in this batch in "
+                f"{time.perf_counter()-t_batch:.2f}s "
+                f"({self._batch_progress['done']:,}/{n_origins_all:,} overall, "
+                f"{n_threads} thread(s))."
+            )
+        self.logger.log("AggregateFlow", done_msg, v=1)
         if n_gap > 0:
             self.logger.log(
                 "AggregateFlow",

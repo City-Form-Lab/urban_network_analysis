@@ -32,6 +32,10 @@ def resolve_output_folder(settings: Settings, folder_prefix: str = "") -> str:
     without this normalisation you get the very confusing "feather saved,
     geojson failed" outcome on the same call.
     """
+    cached = settings._run_output_folder
+    if cached:
+        return cached
+
     output_folder = settings.output_folder
     if settings.output_wStamp:
         from datetime import datetime
@@ -45,6 +49,7 @@ def resolve_output_folder(settings: Settings, folder_prefix: str = "") -> str:
     while output_folder.startswith('//') and not output_folder.startswith('///'):
         output_folder = output_folder[1:]
     os.makedirs(output_folder, exist_ok=True)
+    settings._run_output_folder = output_folder
     return output_folder
 
 

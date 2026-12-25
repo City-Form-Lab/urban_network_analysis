@@ -18,6 +18,7 @@ import os
 import json
 import copy
 import multiprocessing as mp
+from contextlib import contextmanager
 
 class UNA:
 
@@ -42,12 +43,13 @@ class UNA:
 
     def __init__(self, verbosity: int = 1):
         self.topology = Topology()
-        self.topology.logger.verbosity = verbosity
         self.accessibility = None
         self.flow = None
         self.composite_result = None
         self.settings = Settings()
         self.settings.Reset()
+        self.settings.logger_verbosity = verbosity
+        self.topology.logger.verbosity = verbosity
         self.projects = []
 
         self.has_flow_results = False
@@ -195,6 +197,38 @@ class UNA:
 
         self._finalize_batch_composite()
 
+    def _begin_run_log(self, folder_prefix: str = "") -> None:
+        """Apply logger_verbosity and, if output_log, tee logger lines to a text file.
+
+        Resolves the run output folder (including the timestamp subfolder
+        when output_wStamp is True) so the log sits with the other outputs.
+
+        Drops any folder pin left by a previous run or a direct export.
+        Do not nest ``_run_logging``: an inner begin would discard the
+        outer pin.
+        """
+        self.settings._run_output_folder = None
+        self.topology.logger.verbosity = self.settings.logger_verbosity
+        output_folder = resolve_output_folder(self.settings, folder_prefix)
+        if not self.settings.output_log:
+            return
+        file_name = self.settings.output_file_name or "Results"
+        path = os.path.join(output_folder, f"{file_name}_log.txt")
+        self.topology.logger.start_file(path)
+        self.topology.logger.log("UNA", f"Writing log to {path}", v=1)
+
+    def _end_run_log(self) -> None:
+        self.topology.logger.close_file()
+        self.settings._run_output_folder = None
+
+    @contextmanager
+    def _run_logging(self, folder_prefix: str = ""):
+        self._begin_run_log(folder_prefix)
+        try:
+            yield
+        finally:
+            self._end_run_log()
+
     def RunAccessibility(self) -> None:
 
         # Build topology based on settings
@@ -203,74 +237,100 @@ class UNA:
 
         self.settings.Validation()
 
-        self.topology.AddNetwork(self.settings)
-        self.topology.AddOrigins(self.settings)
-        self.topology.AddDestinations(self.settings)
+        with self._run_logging("accessibility_"):
+            self.topology.AddNetwork(self.settings)
+            self.topology.AddOrigins(self.settings)
+            self.topology.AddDestinations(self.settings)
 
-        # Obstacles add a cost penalty to traversing specific edges or nodes.
-        # They affect routing in all accessibility engines — a blocked path or
-        # construction site raises the effective travel cost through that edge.
-        # Observers are NOT loaded here: they are passive flow counters that
-        # only make sense when full paths are enumerated (RunFlow).
-        if (self.settings.obstacle_points_file or '').strip():
-            self.topology.AddObstacles(self.settings)
+            # Obstacles add a cost penalty to traversing specific edges or nodes.
+            # They affect routing in all accessibility engines — a blocked path or
+            # construction site raises the effective travel cost through that edge.
+            # Observers are NOT loaded here: they are passive flow counters that
+            # only make sense when full paths are enumerated (RunFlow).
+            if (self.settings.obstacle_points_file or '').strip():
+                self.topology.AddObstacles(self.settings)
 
-        has_model = False
+            has_model = False
 
-        if self.settings.turns:
-            if not self.settings.elevation:
-                self.topology.logger.log(
-                    "UNA Accessibility",
-                    f"Using AccessibilityWTurns with turn penalties (threshold={self.settings.turn_threshold}, penalty={self.settings.turn_penalty})",
-                    v=1,
-                )
+            # Accessibility engines still score every origin against every
+            # destination. Warn here, not inside the engines, so RunFlow's
+            # gravity-cap pass (which constructs the same engines) stays quiet.
+            self._warn_if_accessibility_ignores_assigned_pairs("UNA Accessibility")
+
+            if self.settings.turns:
+                if not self.settings.elevation:
+                    self.topology.logger.log(
+                        "UNA Accessibility",
+                        f"Using AccessibilityWTurns with turn penalties (threshold={self.settings.turn_threshold}, penalty={self.settings.turn_penalty})",
+                        v=1,
+                    )
+                else:
+                    self.topology.logger.log(
+                        "UNA Accessibility",
+                        f"Using AccessibilityWTurns with turn penalties and elevation (turn threshold={self.settings.turn_threshold}, turn penalty={self.settings.turn_penalty}, elevation penalty={self.settings.elevation_penalty})",
+                        v=1,
+                    )
+
+                self.settings.cluster_parallel = True
+
+                n_origins = len(self.topology.origins.geometry)
+
+                NUM_THREADS = max(1, mp.cpu_count() - 1)
+                self.settings.cluster_workers = NUM_THREADS
+                self.settings.clasters = max(1, min(NUM_THREADS, n_origins))
+
+                self.accessibility = AccessibilityWTurns(self.topology, self.settings)
             else:
-                self.topology.logger.log(
-                    "UNA Accessibility",
-                    f"Using AccessibilityWTurns with turn penalties and elevation (turn threshold={self.settings.turn_threshold}, turn penalty={self.settings.turn_penalty}, elevation penalty={self.settings.elevation_penalty})",
-                    v=1,
-                )
+                # AccessibilityWElevation is used for all non-turn cases:
+                #   elevation=True  → directional weights with elevation_penalty
+                #   elevation=False → elevation_penalty=0, falls back to symmetric
+                #                     weights, equivalent to the base Accessibility engine
+                # This gives obstacle support (partial-edge corrections) in all cases.
+                if self.settings.elevation:
+                    self.topology.logger.log(
+                        "UNA Accessibility",
+                        f"Using AccessibilityWElevation (elevation penalty={self.settings.elevation_penalty})",
+                        v=1,
+                    )
+                else:
+                    self.topology.logger.log(
+                        "UNA Accessibility",
+                        "Using AccessibilityWElevation (no elevation — symmetric weights)",
+                        v=1,
+                    )
+                self.accessibility = AccessibilityWElevation(self.topology, self.settings)
 
-            self.settings.cluster_parallel = True
+            self.accessibility.Centrality(self.settings)
 
-            n_origins = len(self.topology.origins.geometry)
+            self.has_centrality_results = True
 
-            NUM_THREADS = max(1, mp.cpu_count() - 1)
-            self.settings.cluster_workers = NUM_THREADS
-            self.settings.clasters = max(1, min(NUM_THREADS, n_origins))
+            if self.settings.output_folder is None:
+                self.settings.output_folder =  os.path.join(self.settings.data_folder, "Results")
 
-            self.accessibility = AccessibilityWTurns(self.topology, self.settings)
-        else:
-            # AccessibilityWElevation is used for all non-turn cases:
-            #   elevation=True  → directional weights with elevation_penalty
-            #   elevation=False → elevation_penalty=0, falls back to symmetric
-            #                     weights, equivalent to the base Accessibility engine
-            # This gives obstacle support (partial-edge corrections) in all cases.
-            if self.settings.elevation:
-                self.topology.logger.log(
-                    "UNA Accessibility",
-                    f"Using AccessibilityWElevation (elevation penalty={self.settings.elevation_penalty})",
-                    v=1,
-                )
-            else:
-                self.topology.logger.log(
-                    "UNA Accessibility",
-                    "Using AccessibilityWElevation (no elevation — symmetric weights)",
-                    v=1,
-                )
-            self.accessibility = AccessibilityWElevation(self.topology, self.settings)
+            if self.has_centrality_results:
+                self.accessibility.ExportAccessibilityResults(self.settings, folder_prefix="accessibility_", file_name=self.settings.output_file_name)
 
-        self.accessibility.Centrality(self.settings)
+            # should i clean up the topology and accessibility results from memory after export? maybe not, as user might want to run flow after centrality and it would be good to have the topology already built. I can always add a function to clear results from memory if needed.
 
-        self.has_centrality_results = True
+    def _warn_if_accessibility_ignores_assigned_pairs(self, event: str) -> None:
+        """Log when a shared origin-destination id will not filter this run.
 
-        if self.settings.output_folder is None:
-            self.settings.output_folder =  os.path.join(self.settings.data_folder, "Results")
-
-        if self.has_centrality_results:
-            self.accessibility.ExportAccessibilityResults(self.settings, folder_prefix="accessibility_", file_name=self.settings.output_file_name)
-
-        # should i clean up the topology and accessibility results from memory after export? maybe not, as user might want to run flow after centrality and it would be good to have the topology already built. I can always add a function to clear results from memory if needed.
+        Both id columns together mean the user asked for assigned pairs.
+        Accessibility and the OD matrix still use every origin and every
+        destination. ``destination_id_column`` alone is only a label.
+        """
+        ord_col = (self.settings.origin_destination_id_column or "").strip()
+        dst_col = (self.settings.destination_id_column or "").strip()
+        if not (ord_col and dst_col):
+            return
+        self.topology.logger.log(
+            event,
+            "WARNING: origin_destination_id_column and destination_id_column "
+            "are set, but this analysis does not filter origin-destination "
+            "pairs. The ids are ignored and every origin is scored against "
+            "every destination. Assigned pairs are honored by RunFlow().",
+            v=1,
+        )
 
     def _ResolveGravityCap(self) -> None:
         """Resolve a percentile-string flow_gravity_cap ("p95", "max")
@@ -415,41 +475,44 @@ class UNA:
 
         self.settings.Validation()
 
-        self.topology.AddNetwork(self.settings)
-        self.topology.AddOrigins(self.settings)
-        self.topology.AddDestinations(self.settings)
+        with self._run_logging("ODM_"):
+            self.topology.AddNetwork(self.settings)
+            self.topology.AddOrigins(self.settings)
+            self.topology.AddDestinations(self.settings)
 
-        # Obstacles add a cost penalty to traversing specific edges or
-        # nodes and therefore belong in an OD cost matrix just as they
-        # do in accessibility and flow runs. Same conditional load as
-        # RunAccessibility / RunFlow.
-        if (self.settings.obstacle_points_file or '').strip():
-            self.topology.AddObstacles(self.settings)
+            # Obstacles add a cost penalty to traversing specific edges or
+            # nodes and therefore belong in an OD cost matrix just as they
+            # do in accessibility and flow runs. Same conditional load as
+            # RunAccessibility / RunFlow.
+            if (self.settings.obstacle_points_file or '').strip():
+                self.topology.AddObstacles(self.settings)
 
-        # OD_Matrix() needs graph_engine on the main instance — force single-threaded
-        self.settings.cluster_parallel = False
+            # OD_Matrix() needs graph_engine on the main instance — force single-threaded
+            self.settings.cluster_parallel = False
 
-        if self.settings.turns:
-            self.topology.logger.log("RunODM", f"Using AccessibilityWTurns (turn threshold={self.settings.turn_threshold}, penalty={self.settings.turn_penalty})", v=1)
-            engine = AccessibilityWTurns(self.topology, self.settings)
-        elif self.settings.elevation:
-            self.topology.logger.log("RunODM", f"Using AccessibilityWElevation (elevation penalty={self.settings.elevation_penalty})", v=1)
-            engine = AccessibilityWElevation(self.topology, self.settings)
-        else:
-            self.topology.logger.log("RunODM", "Using Accessibility engine", v=1)
-            engine = AccessibilityWElevation(self.topology, self.settings)
+            self._warn_if_accessibility_ignores_assigned_pairs("RunODM")
 
-        if self.settings.output_folder is None:
-            self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
+            if self.settings.turns:
+                self.topology.logger.log("RunODM", f"Using AccessibilityWTurns (turn threshold={self.settings.turn_threshold}, penalty={self.settings.turn_penalty})", v=1)
+                engine = AccessibilityWTurns(self.topology, self.settings)
+            elif self.settings.elevation:
+                self.topology.logger.log("RunODM", f"Using AccessibilityWElevation (elevation penalty={self.settings.elevation_penalty})", v=1)
+                engine = AccessibilityWElevation(self.topology, self.settings)
+            else:
+                self.topology.logger.log("RunODM", "Using Accessibility engine", v=1)
+                engine = AccessibilityWElevation(self.topology, self.settings)
 
-        engine.OD_Matrix(search_radius=self.settings.search_radius)
-        engine.ExportODM(
-            self.settings,
-            folder_prefix="ODM_",
-            file_name=file_name or self.settings.output_file_name,
-            format=format,
-            speed=speed,
-        )
+            if self.settings.output_folder is None:
+                self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
+
+            engine.OD_Matrix(search_radius=self.settings.search_radius)
+            engine.ExportODM(
+                self.settings,
+                folder_prefix="ODM_",
+                file_name=file_name or self.settings.output_file_name,
+                format=format,
+                speed=speed,
+            )
 
     def RunFlow(self) -> None:
 
@@ -457,85 +520,86 @@ class UNA:
 
         self.settings.Validation()
 
-        # clasters
+        with self._run_logging("flow_"):
+            # clasters
 
-        self.topology.AddNetwork(self.settings)
-        self.topology.AddOrigins(self.settings)
-        self.topology.AddDestinations(self.settings)
+            self.topology.AddNetwork(self.settings)
+            self.topology.AddOrigins(self.settings)
+            self.topology.AddDestinations(self.settings)
 
-        if (self.settings.observer_points_file or '').strip():
-            self.topology.AddObservers(self.settings)
+            if (self.settings.observer_points_file or '').strip():
+                self.topology.AddObservers(self.settings)
 
-        if (self.settings.obstacle_points_file or '').strip():
-            self.topology.AddObstacles(self.settings)
+            if (self.settings.obstacle_points_file or '').strip():
+                self.topology.AddObstacles(self.settings)
 
-        # Choose most optimal model for calculation based on settings and data size
+            # Choose most optimal model for calculation based on settings and data size
 
-        n_origins =  len(self.topology.origins.geometry)
+            n_origins =  len(self.topology.origins.geometry)
 
-        NUM_THREADS     = max(1, mp.cpu_count() - 1)
-        n_clusters      = max(1, min(NUM_THREADS, n_origins))
-        self.topology.BuildClusters(n_clusters, self.settings.search_radius)
+            NUM_THREADS     = max(1, mp.cpu_count() - 1)
+            n_clusters      = max(1, min(NUM_THREADS, n_origins))
+            self.topology.BuildClusters(n_clusters, self.settings.search_radius)
 
-        self.topology.logger.log("UNA Flow", f"Running Flow with {n_clusters} clusters and {NUM_THREADS} threads.", v=1)
+            self.topology.logger.log("UNA Flow", f"Running Flow with {n_clusters} clusters and {NUM_THREADS} threads.", v=1)
 
-        # Auto gravity cap: when flow_gravity_cap is a percentile string
-        # ("p95", "p99", "max"), derive the numeric cap from a gravity
-        # accessibility pass over this run's own origins/destinations/
-        # network before dispatching the flow engine.
-        if (self.settings.flow_decay
-                and str(self.settings.flow_decay_method).strip().lower() == "gravity_cap"
-                and isinstance(self.settings.flow_gravity_cap, str)):
-            self._ResolveGravityCap()
-
-
-        # Store the engine on `self` so RunBatch (and any other post-run
-        # inspection — e.g., _capture_batch_row's composite-output capture)
-        # can find its result attributes (edge_flow, edge_flow_AB/BA, node_flow, …).
-        # This mirrors what RunAccessibility does with self.accessibility.
-        #
-        # Engine dispatch (settings.flow_engine):
-        #   "k_alternatives" (default) — path-enumerating Flow engine.
-        #   "aggregate_flow"           — marginal-flow AggregateFlow;
-        #                                 scales to state-wide analyses.
-        # Both engines populate the same result attributes
-        # (edge_flow / edge_flow_AB / edge_flow_BA / node_flow), so
-        # every downstream consumer works unchanged.
-        if self.settings.flow_engine == "aggregate_flow":
-            self.flow = AggregateFlow(self.topology)
-        else:
-            self.flow = Flow(self.topology)
+            # Auto gravity cap: when flow_gravity_cap is a percentile string
+            # ("p95", "p99", "max"), derive the numeric cap from a gravity
+            # accessibility pass over this run's own origins/destinations/
+            # network before dispatching the flow engine.
+            if (self.settings.flow_decay
+                    and str(self.settings.flow_decay_method).strip().lower() == "gravity_cap"
+                    and isinstance(self.settings.flow_gravity_cap, str)):
+                self._ResolveGravityCap()
 
 
-        self.flow.Centrality(self.settings)
-
-        if self.settings.output_folder is None:
-            self.settings.output_folder =  os.path.join(self.settings.data_folder, "Results")
-
-        self.flow.ExportFlowResult(
-            settings      = self.settings,
-            folder_prefix = "flow_",
-            file_name     = self.settings.output_file_name,
-        )
-
-        # Route-chain detour scan (k_alternatives only).
-        if self.settings.flow_detour_scan:
-            if self.settings.flow_engine != "k_alternatives":
-                self.topology.logger.log(
-                    "Detours",
-                    "WARNING: flow_detour_scan requires "
-                    "flow_engine='k_alternatives' (the aggregate engine "
-                    "enumerates no discrete routes) — scan skipped.", v=1)
+            # Store the engine on `self` so RunBatch (and any other post-run
+            # inspection — e.g., _capture_batch_row's composite-output capture)
+            # can find its result attributes (edge_flow, edge_flow_AB/BA, node_flow, …).
+            # This mirrors what RunAccessibility does with self.accessibility.
+            #
+            # Engine dispatch (settings.flow_engine):
+            #   "k_alternatives" (default) — path-enumerating Flow engine.
+            #   "aggregate_flow"           — marginal-flow AggregateFlow;
+            #                                 scales to state-wide analyses.
+            # Both engines populate the same result attributes
+            # (edge_flow / edge_flow_AB / edge_flow_BA / node_flow), so
+            # every downstream consumer works unchanged.
+            if self.settings.flow_engine == "aggregate_flow":
+                self.flow = AggregateFlow(self.topology)
             else:
-                from .Tools.Detours import Detours
-                from .Engines.Base import write_gdf_outputs
-                self.detour_scan = Detours(self.topology).ScanRoutes(
-                    self.settings, self.flow._route_records)
-                write_gdf_outputs(
-                    self.detour_scan, self.settings,
-                    self.flow.last_output_folder,
-                    (self.settings.output_file_name or "flow") + "_detour_scan",
-                    self.topology.logger, "Detours", desc="route-detour-scan")
+                self.flow = Flow(self.topology)
+
+
+            self.flow.Centrality(self.settings)
+
+            if self.settings.output_folder is None:
+                self.settings.output_folder =  os.path.join(self.settings.data_folder, "Results")
+
+            self.flow.ExportFlowResult(
+                settings      = self.settings,
+                folder_prefix = "flow_",
+                file_name     = self.settings.output_file_name,
+            )
+
+            # Route-chain detour scan (k_alternatives only).
+            if self.settings.flow_detour_scan:
+                if self.settings.flow_engine != "k_alternatives":
+                    self.topology.logger.log(
+                        "Detours",
+                        "WARNING: flow_detour_scan requires "
+                        "flow_engine='k_alternatives' (the aggregate engine "
+                        "enumerates no discrete routes) — scan skipped.", v=1)
+                else:
+                    from .Tools.Detours import Detours
+                    from .Engines.Base import write_gdf_outputs
+                    self.detour_scan = Detours(self.topology).ScanRoutes(
+                        self.settings, self.flow._route_records)
+                    write_gdf_outputs(
+                        self.detour_scan, self.settings,
+                        self.flow.last_output_folder,
+                        (self.settings.output_file_name or "flow") + "_detour_scan",
+                        self.topology.logger, "Detours", desc="route-detour-scan")
 
     def RunDetours(self) -> None:
         """Find point pairs whose network route far exceeds the straight line.
@@ -568,23 +632,24 @@ class UNA:
                         f"(use detour_mode='audit' for the no-input "
                         f"network audit).")
 
-        self.topology.AddNetwork(self.settings)
-        if od_mode:
-            self.topology.AddOrigins(self.settings)
-            self.topology.AddDestinations(self.settings)
+        with self._run_logging("detours_"):
+            self.topology.AddNetwork(self.settings)
+            if od_mode:
+                self.topology.AddOrigins(self.settings)
+                self.topology.AddDestinations(self.settings)
 
-        from .Tools.Detours import Detours
-        self.detours = Detours(self.topology)
-        self.detours.Compute(self.settings)
+            from .Tools.Detours import Detours
+            self.detours = Detours(self.topology)
+            self.detours.Compute(self.settings)
 
-        if self.settings.output_folder is None:
-            self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
+            if self.settings.output_folder is None:
+                self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
 
-        file_name = self.settings.output_file_name
-        if not file_name or file_name == "Results":
-            file_name = "detours"
-        self.detours.Export(self.settings, folder_prefix="detours_",
-                            file_name=file_name)
+            file_name = self.settings.output_file_name
+            if not file_name or file_name == "Results":
+                file_name = "detours"
+            self.detours.Export(self.settings, folder_prefix="detours_",
+                                file_name=file_name)
 
     def RunClusters(self) -> None:
         """Network single-linkage clustering of the origins layer.
@@ -603,21 +668,22 @@ class UNA:
         """
         self.settings.Validation()
 
-        self.topology.AddNetwork(self.settings)
-        self.topology.AddOrigins(self.settings)
+        with self._run_logging("clusters_"):
+            self.topology.AddNetwork(self.settings)
+            self.topology.AddOrigins(self.settings)
 
-        from .Tools.Clusters import Clusters
-        self.clusters = Clusters(self.topology)
-        self.clusters.Compute(self.settings)
+            from .Tools.Clusters import Clusters
+            self.clusters = Clusters(self.topology)
+            self.clusters.Compute(self.settings)
 
-        if self.settings.output_folder is None:
-            self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
+            if self.settings.output_folder is None:
+                self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
 
-        file_name = self.settings.output_file_name
-        if not file_name or file_name == "Results":
-            file_name = "clusters"
-        self.clusters.Export(self.settings, folder_prefix="clusters_",
-                             file_name=file_name)
+            file_name = self.settings.output_file_name
+            if not file_name or file_name == "Results":
+                file_name = "clusters"
+            self.clusters.Export(self.settings, folder_prefix="clusters_",
+                                 file_name=file_name)
 
     def RunFacilityAllocation(self) -> None:
         """Optimal facility siting among candidate locations.
@@ -634,27 +700,28 @@ class UNA:
         """
         self.settings.Validation()
 
-        self.topology.AddNetwork(self.settings)
-        self.topology.AddOrigins(self.settings)
-        self.topology.AddDestinations(self.settings)
+        with self._run_logging("facility_allocation_"):
+            self.topology.AddNetwork(self.settings)
+            self.topology.AddOrigins(self.settings)
+            self.topology.AddDestinations(self.settings)
 
-        # Obstacles raise traversal costs for this engine exactly as
-        # they do for flow/accessibility. Observers are flow-only.
-        if (self.settings.obstacle_points_file or '').strip():
-            self.topology.AddObstacles(self.settings)
+            # Obstacles raise traversal costs for this engine exactly as
+            # they do for flow/accessibility. Observers are flow-only.
+            if (self.settings.obstacle_points_file or '').strip():
+                self.topology.AddObstacles(self.settings)
 
-        from .Engines.FacilityAllocation import FacilityAllocation
-        self.facility_allocation = FacilityAllocation(self.topology)
-        self.facility_allocation.Centrality(self.settings)
+            from .Engines.FacilityAllocation import FacilityAllocation
+            self.facility_allocation = FacilityAllocation(self.topology)
+            self.facility_allocation.Centrality(self.settings)
 
-        if self.settings.output_folder is None:
-            self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
+            if self.settings.output_folder is None:
+                self.settings.output_folder = os.path.join(self.settings.data_folder, "Results")
 
-        self.facility_allocation.ExportFacilityAllocationResults(
-            settings      = self.settings,
-            folder_prefix = "facility_allocation_",
-            file_name     = self.settings.output_file_name,
-        )
+            self.facility_allocation.ExportFacilityAllocationResults(
+                settings      = self.settings,
+                folder_prefix = "facility_allocation_",
+                file_name     = self.settings.output_file_name,
+            )
 
     ## HELPER FUNCTIONS
 
@@ -924,34 +991,35 @@ class UNA:
         if not self.composite_results:
             raise RuntimeError("Call _compute_batch_composite() before _export_batch_composite().")
 
-        settings = self.settings
-        output_folder = resolve_output_folder(settings, folder_prefix)
-        single = len(self.composite_results) == 1
+        with self._run_logging(folder_prefix):
+            settings = self.settings
+            output_folder = resolve_output_folder(settings, folder_prefix)
+            single = len(self.composite_results) == 1
 
-        for group_name, gdf in self.composite_results:
-            # One join target → plain "composite"; several → suffix each
-            # file with its join layer's name.
-            out_name = file_name if single else f"{file_name}_{group_name}"
+            for group_name, gdf in self.composite_results:
+                # One join target → plain "composite"; several → suffix each
+                # file with its join layer's name.
+                out_name = file_name if single else f"{file_name}_{group_name}"
 
-            wrote_any = write_gdf_outputs(
-                gdf, settings, output_folder, out_name,
-                self.topology.logger, "RunBatch", desc="Composite", csv_drop_geometry=False,
-            )
-
-            if not wrote_any:
-                path = os.path.join(output_folder, f"{out_name}.csv")
-                csv_gdf = (gdf.drop(columns="geometry")
-                           if "geometry" in gdf.columns else gdf)
-                csv_gdf.to_csv(path, index=False, sep=settings.csv_delimiter)
-                self.topology.logger.log(
-                    'RunBatch',
-                    f"Composite CSV → {path} (fallback: no output_* flag was set)",
-                    v=1,
+                wrote_any = write_gdf_outputs(
+                    gdf, settings, output_folder, out_name,
+                    self.topology.logger, "RunBatch", desc="Composite", csv_drop_geometry=False,
                 )
 
-        self.topology.logger.log(
-            'RunBatch',
-            f"All composite outputs ({len(self.composite_results)} "
-            f"composite{'s' if not single else ''}) written to {output_folder}",
-            v=1,
-        )
+                if not wrote_any:
+                    path = os.path.join(output_folder, f"{out_name}.csv")
+                    csv_gdf = (gdf.drop(columns="geometry")
+                               if "geometry" in gdf.columns else gdf)
+                    csv_gdf.to_csv(path, index=False, sep=settings.csv_delimiter)
+                    self.topology.logger.log(
+                        'RunBatch',
+                        f"Composite CSV → {path} (fallback: no output_* flag was set)",
+                        v=1,
+                    )
+
+            self.topology.logger.log(
+                'RunBatch',
+                f"All composite outputs ({len(self.composite_results)} "
+                f"composite{'s' if not single else ''}) written to {output_folder}",
+                v=1,
+            )

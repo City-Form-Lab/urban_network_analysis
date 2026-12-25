@@ -98,7 +98,7 @@ Key field groups:
 | **Flow** | `flow_engine`, `flow_detour_ratio`, `flow_detour_mode`, `flow_decay`, `flow_decay_method`, `flow_path_detour_penalty`, `flow_origin_weights`, `flow_destination_weights`, `flow_return_directional` |
 | **Batch composite** | `batch_composite_output`, `batch_composite_result_column`, `batch_composite_column_prefix`, `batch_composite_sum_column_name` |
 | **Observer / Obstacle** | `observer_points_file`, `obstacle_points_file`, `obstacle_points_penalty_column` |
-| **Output** | `output_folder`, `output_geojson`, `output_feather`, `output_csv`, `output_file_name`, `result_prefix` |
+| **Output** | `output_folder`, `output_geojson`, `output_feather`, `output_csv`, `output_file_name`, `output_log`, `result_prefix` |
 
 `settings.Validation()` is called automatically before each run, which checks enum-like fields.
 

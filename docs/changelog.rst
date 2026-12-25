@@ -3,6 +3,25 @@ Changelog
 
 This page will track changes in future UNA releases.
 
+.. rubric:: Unreleased
+
+- **Assigned origin-destination routing for flow.** When
+  ``origin_destination_id_column`` and ``destination_id_column`` are
+  both set, ``RunFlow()`` on either engine routes each origin only to
+  destinations that share its id and sums those pairs into the usual
+  edge and node flow. When both are set, ``RunAccessibility()`` and 
+  ``RunODM()`` warn and still use every origin and destination.
+- **Origin batching for assigned-pair aggregate flow.** Set
+  ``flow_od_batch_size`` to a positive origin count and
+  ``aggregate_flow`` processes assigned pairs in chunks of that size,
+  summing each chunk into the same edge and node flow. ``0`` (the
+  default) keeps one pass with all nodes. The setting is ignored 
+  unless both id columns are set.
+- **Run log file.** Set ``output_log = True`` to write the timed
+  logger lines that print to the terminal into
+  ``<output_file_name>_log.txt`` in the run output folder. The
+  terminal still prints as usual.
+  
 .. rubric:: v2.12.2
 
 - **Critical log messages are no longer silenced at verbosity 0.**

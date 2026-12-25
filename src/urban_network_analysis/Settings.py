@@ -23,6 +23,11 @@ def _json_dumps(data, indent: int = 2) -> str:
     return _NUMERIC_ARRAY_RE.sub(_inline, text)
 
 
+def _field_is_serialized(f) -> bool:
+    """True unless the dataclass field is marked metadata serialize=False."""
+    return bool(f.metadata.get("serialize", True))
+
+
 @dataclass
 class Settings:
 
@@ -118,6 +123,13 @@ class Settings:
 
     #output_folder_prefix: str = "Prefix_" # It is used in centrality export
     output_file_name: str = "Results"   # It is used in centrality export
+    output_log: bool = False  # write logger lines to <run output folder>/<output_file_name>_log.txt
+
+    # Current-run output folder cache. Not a saved setting.
+    _run_output_folder: str | None = field(
+        default=None,
+        metadata={"serialize": False},
+    )
 
 
     ##——— FLOW SETTINGS———
@@ -131,6 +143,8 @@ class Settings:
     #                      subgraph; scales to state-wide analyses where
     #                      k_alternatives becomes infeasible.
     flow_engine: Literal["k_alternatives", "aggregate_flow"] = "aggregate_flow"
+
+    flow_od_batch_size: int = 0               # Assigned-pair origins per aggregate_flow batch; 0 = one pass. Ignored without id columns.
 
     flow_detour_ratio: float = 1.05           # Maximum path length as a ratio of the shortest path (1.05 = 5% detour allowed)
     flow_detour_buffer: float = 100.0           # Maximum extra distance allowed for alternative paths (in same units as network distances, e.g. meters)
@@ -459,6 +473,8 @@ class Settings:
             key = str(key).strip()
             if key not in valid_fields:
                 continue
+            if not _field_is_serialized(valid_fields[key]):
+                continue
             if raw is None or str(raw).strip() in ('', 'nan', 'NaN', 'NaT'):
                 continue
 
@@ -508,6 +524,8 @@ class Settings:
             if key not in valid_fields:
                 print(f"Warning: '{key}' from file is not a recognized Settings attribute (skipping)")
                 continue
+            if not _field_is_serialized(self.__dataclass_fields__[key]):
+                continue
             if key == 'knn_weights' and isinstance(value, str):
                 try:
                     vals = [float(x.strip()) for x in value.split(',')]
@@ -522,6 +540,7 @@ class Settings:
                     except Exception as e:
                         print(f"Warning: Could not convert knn_weights to np.array: {e}")
             setattr(self, key, value)
+        self._run_output_folder = None
         self.Validation()
         print(f"Settings loaded from: {input_path}")
 
@@ -736,6 +755,11 @@ class Settings:
                 f"got {self.fa_new_facilities}."
             )
 
+        if int(self.flow_od_batch_size) < 0:
+            errors.append(
+                f"flow_od_batch_size must be >= 0 (0 = one pass over every "
+                f"origin), got {self.flow_od_batch_size}."
+            )
         if float(self.snap_distance_cutoff) < 0.0:
             errors.append(
                 f"snap_distance_cutoff must be >= 0 (0 = disabled), got "
@@ -801,6 +825,8 @@ class Settings:
         _defaults = Settings()
         result = {}
         for f in _dc.fields(self):
+            if not _field_is_serialized(f):
+                continue
             val = getattr(self, f.name)
             default = getattr(_defaults, f.name)
             if compact:

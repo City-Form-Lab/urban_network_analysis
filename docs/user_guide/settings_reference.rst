@@ -210,11 +210,14 @@ Origins, destinations, and weights
 
    Column in ``origins_file`` holding a destination-group ID for
    per-origin routing assignment. When both this and
-   :py:data:`destination_id_column` are set, each origin routes only
-   to destinations whose ``destination_id_column`` matches — e.g. route
-   each school only to bus stops in the same district. Leave both empty
-   for the default "every origin routes to all reachable destinations"
-   behavior.
+   :py:data:`destination_id_column` are set, ``RunFlow()`` routes each
+   origin only to destinations whose ``destination_id_column`` matches
+   — e.g. route each school only to bus stops in the same district —
+   and sums those pairs into the usual flow outputs. Both flow engines
+   honor the columns. ``RunAccessibility()`` and ``RunODM()`` log a
+   warning and still use every origin and every destination. Leave
+   both empty for the default "every origin routes to all reachable
+   destinations" behavior. A batch pairing file can set the same fields.
 
 .. py:data:: destination_id_column
 
@@ -527,6 +530,18 @@ Output formats and paths
    Base filename for output files (extension added automatically).
    Change per run to keep outputs identifiable.
 
+.. py:data:: output_log
+
+   :Type: ``bool``
+   :Default: ``False``
+
+   When True, the timed logger lines that print to the terminal are also
+   written to ``<output_file_name>_log.txt`` in the same run folder as
+   the other outputs (the timestamped subfolder when
+   ``output_wStamp`` is True; otherwise ``output_folder`` itself). The
+   file is overwritten at the start of each ``Run*`` call and flushed
+   after every line. The terminal still prints as usual.
+
 
 Flow analysis — engine selection
 --------------------------------
@@ -542,17 +557,32 @@ Flow analysis — engine selection
    OD pair's full gradient-overlap envelope in a single pass — no path
    enumeration — and scales to state-wide analyses where path
    enumeration becomes infeasible. Turn-aware routing and assigned
-   routing are not yet supported by this engine. See
+   routing (a shared id on the origin and destination layers) are
+   supported. Route-alternatives export is not. See
    :doc:`../concepts/aggregate_flow`.
 
    ``"k_alternatives"`` enumerates up to *K* discrete alternative paths
    per origin-destination pair with Plateau's penalty method — full
-   path-level fidelity; required for turn-aware flow, assigned routing,
-   and :py:data:`flow_output_routes`. See
+   path-level fidelity. It supports turn-aware routing, assigned
+   routing, and :py:data:`flow_output_routes`. See
    :doc:`../concepts/k_alternatives`.
 
    Both engines populate the same outputs, so everything downstream
    (exports, batch runs) works unchanged when switching.
+
+.. py:data:: flow_od_batch_size
+
+   :Type: ``int``
+   :Default: ``0``
+
+   How many *assigned* origin-destination pairs ``aggregate_flow`` 
+   processes at a time. ``0`` runs them all in one pass. 
+   A positive number splits the origins into 
+   groups of that size and adds the results together.
+   This only applies when both
+   :py:data:`origin_destination_id_column` and
+   :py:data:`destination_id_column` are set. 
+   ``k_alternatives`` ignores it. Negative values are rejected.
 
 
 Flow analysis — detour envelope and path enumeration

@@ -166,11 +166,27 @@ Practical notes:
   by this feature.
 
 
+Assigned routing
+----------------
+
+When both
+:py:data:`../user_guide/settings_reference:origin_destination_id_column`
+and
+:py:data:`../user_guide/settings_reference:destination_id_column` are
+set, each origin is routed only to destinations that share its id.
+Trip shares, nearest-destination choice, and the via-arc kernel use
+that matched set, and the usual edge and node flow is the sum of
+those pairs. Destinations no origin names are skipped in the backward
+search. The same columns work on the k_alternatives engine. Leave
+both empty to route every origin to every reachable destination.
+``RunAccessibility()`` and ``RunODM()`` do not filter on these columns;
+they log a warning and still score every origin against every
+destination.
+
+
 Current limitations
 -------------------
 
-- **Assigned routing** (``origin_destination_id_column``) is not yet
-  supported.
 - **Route-alternatives export**
   (:py:data:`../user_guide/settings_reference:flow_output_routes`)
   requires discrete paths and is therefore a k_alternatives capability;
@@ -186,9 +202,10 @@ When to use which engine
 Use ``aggregate_flow`` (the default) when you want flow spread over
 the complete envelope of viable streets, and for regional and
 state-wide models where the OD count makes enumeration infeasible.
-Switch to ``k_alternatives`` for assigned OD routing and whenever you
-need the actual route geometries (route-alternatives export). Both
-engines support turn-aware and elevation-aware routing.
+Switch to ``k_alternatives`` whenever you need the actual route
+geometries (route-alternatives export). Both engines support
+turn-aware routing, elevation-aware routing, and assigned
+origin-destination ids.
 
 
 Related pages
